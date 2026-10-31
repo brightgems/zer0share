@@ -205,6 +205,14 @@ def merge_partition(table: str, df: pd.DataFrame, date_col: str) -> int:
     if df is None or len(df) == 0 or date_col not in df.columns:
         return 0
     df = df.copy()
+    # 日期列收敛 (与 storage.coerce_date_dtypes 同一契约): 全新分区走 else 分支
+    # 时裸落接口 dtype, 是 dtype 漂移的唯一入口 —— 同列在 A 分区 Int64、B 分区
+    # String 会让全表 glob 真物化炸 SchemaError。
+    try:
+        from zer0share.storage import coerce_date_dtypes
+        df = coerce_date_dtypes(df)
+    except Exception:
+        pass
     dcol = df[date_col].astype(str).str.replace("-", "", regex=False).str.slice(0, 8)
     df["__d"] = dcol
     keys = _dedup_keys(df, date_col, table)

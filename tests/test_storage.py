@@ -230,6 +230,60 @@ def test_daily_partition_store_read_missing_returns_empty(tmp_path):
     assert store.read("20240102").empty
 
 
+# --------------------------------------------------------------------------- #
+# 日期列写入契约 (2026-11-01 缺陷回归: 全新分区裸落接口 dtype -> 逐分区漂移 ->
+# 全表 glob 真物化 SchemaError; write() 路径此前完全无人守护)
+
+
+def test_write_coerces_date_columns_to_string(tmp_path):
+    """write() 全新分区: 接口返回 int 日期列 -> 落盘必须 String 'YYYYMMDD'。"""
+    import pyarrow.parquet as pq
+    from zer0share.storage import DailyPartitionStore
+
+    store = DailyPartitionStore(tmp_path / "daily_kline")
+    df = pd.DataFrame({"ts_code": ["000001.SZ"], "trade_date": [20261030],
+                       "end_date": [20260930.0], "close": [10.5]})
+    store.write("20261030", df)
+    schema = pq.read_schema(tmp_path / "daily_kline" / "date=20261030" / "data.parquet")
+    types = dict(zip(schema.names, [str(t) for t in schema.types]))
+    assert types["trade_date"] == "string"
+    assert types["end_date"] == "string"
+    assert types["close"] == "double"
+    assert store.read("20261030").iloc[0]["trade_date"] == "20261030"
+
+
+def test_merge_coerces_date_columns_on_fresh_partition(tmp_path):
+    from zer0share.storage import DailyPartitionStore
+
+    store = DailyPartitionStore(tmp_path / "moneyflow")
+    df = pd.DataFrame({"ts_code": ["000001.SZ"], "trade_date": [20261030], "net_mf": [1.0]})
+    store.merge(df, date_col="trade_date", keys=["ts_code", "trade_date"], name="mf")
+    got = store.read("20261030")
+    assert got.iloc[0]["trade_date"] == "20261030"
+    assert str(got["trade_date"].dtype) == "object"
+
+
+def test_coerce_date_dtypes_never_touches_non_date_values(tmp_path):
+    """列名像日期但值不是日期 -> 原样保留 (不得篡改业务数据)。"""
+    from zer0share.storage import coerce_date_dtypes
+
+    df = pd.DataFrame({"end_date": ["not-a-date"], "trade_date": [20261030],
+                       "roe_dt": [0.15], "netprofit_yoy": [12.3]})
+    out = coerce_date_dtypes(df)
+    assert out["end_date"].tolist() == ["not-a-date"]
+    assert out["trade_date"].tolist() == ["20261030"]
+    assert str(out["roe_dt"].dtype) == "float64"
+    assert str(out["netprofit_yoy"].dtype) == "float64"
+
+
+def test_coerce_date_dtypes_handles_iso_and_null(tmp_path):
+    from zer0share.storage import coerce_date_dtypes
+
+    out = coerce_date_dtypes(pd.DataFrame({"trade_date": ["2026-10-30"], "ann_date": [None]}))
+    assert out["trade_date"].tolist() == ["20261030"]
+    assert out["ann_date"].tolist() == [None]
+
+
 def test_snapshot_store_write_and_read(tmp_path):
     from zer0share.storage import SnapshotStore
 

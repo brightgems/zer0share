@@ -1,11 +1,83 @@
 import duckdb
 import os
+import re
 import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 from datetime import date, datetime, timezone
 from loguru import logger
 from pathlib import Path
+
+
+# ---------------------------------------------------------------- 日期列契约
+# 为什么需要: parquet glob 扫描按**列名**推断全局 schema, 不按分区。同一列名若
+# 在 A 分区是 Int64、B 分区是 String, `pl.scan_parquet('.../date=*/data.parquet')`
+# 在**真物化**时炸 SchemaError —— 而 `.head(1)` / `collect_schema()` 仍然全绿
+# (谓词下推只读第一个文件), 所以冒烟测试永远看不出问题。
+#
+# 历史缺陷 (2026-11-01 实测): match_dtypes 只在"新旧分区都存在"时对齐 dtype;
+# DailyPartitionStore.write() 更是完全绕过合并直接覆盖写。而 tushare 接口本身
+# 对不同表的日期列返回不一致 (repurchase/cb_basic/income 返回 object=String,
+# daily/moneyflow 返回 int64), 于是**全新分区**裸落接口 dtype -> 漂移每天新增。
+# 修复口径: 写入前一律把"已知日期列"收敛为字符串 'YYYYMMDD', 与既有分区多数
+# 口径、以及本仓所有下游脚本的假设 (pl.col('trade_date').str.to_date) 一致。
+_DATEISH = re.compile(
+    r"^date$"
+    r"|^[a-z0-9]+(_[a-z0-9]+)*_date$"      # ann_date / f_ann_date / conv_stop_date ...
+    r"|^(ann|f_ann|float|cal|pre|list|delist|record|ex|pay|div_list|imp_ann|"
+    r"first_ann|value|maturity|conv_start|conv_end|conv_stop|week|nav|pub|base|begin|"
+    r"setup|in|out|exp|change|report)_date$"
+    r"|^datetime$"
+)
+# 明确不是日期的字段: 名字里含 date/time/dt 但语义是数值或枚举。
+# (实测踩坑: time_deposits 是资产负债表"定期存款"金额; trade_time_desc 是单位说明)
+_NOT_A_DATE = frozenset({
+    "roe_dt", "q_dt_roe", "dt_eps", "dt_netprofit_yoy", "dt_eps_yoy",
+    "time_deposits", "trade_time_desc", "d_mode_desc", "d_mode",
+    "trade_time", "update_time", "datetime", "time", "row_id",
+})
+
+
+def date_columns(df: pd.DataFrame) -> list[str]:
+    """该 DataFrame 里应强制为字符串的日期列 (列名启发式, 排除已知数值列)。"""
+    return [c for c in df.columns
+            if c not in _NOT_A_DATE and _DATEISH.search(str(c))]
+
+
+def coerce_date_dtypes(df: pd.DataFrame, cols: list[str] | None = None) -> pd.DataFrame:
+    """把日期列收敛成字符串 'YYYYMMDD' —— 写入侧的硬契约。
+
+    只在值"看起来就是日期"时才转: 8 位纯数字 (20261030) 或 YYYY-MM-DD 字符串
+    或 datetime 类型。含非日期值的列保持原样, 绝不因为列名像日期就篡改业务
+    数据 (宁可不转, 也不能把一列数字截成 '1234')。float 型 (20261030.0, 接口
+    偶发) 先判整值再转。
+    """
+    cols = cols if cols is not None else date_columns(df)
+    pat = re.compile(r"^\d{8}$|^\d{4}-\d{2}-\d{2}$")
+    for c in cols:
+        if c not in df.columns:
+            continue
+        s = df[c]
+        if s.dtype == "object":
+            vals = [v for v in s.tolist() if v is not None and str(v).strip() != ""]
+            if not vals or not all(pat.match(str(v).strip()) for v in vals):
+                continue
+            df[c] = [None if v is None or str(v).strip() == ""
+                     else str(v).strip().replace("-", "") for v in s.tolist()]
+            continue
+        try:
+            conv = pd.to_numeric(s, errors="coerce")
+        except (TypeError, ValueError):
+            conv = None
+        if conv is not None:
+            ok = conv.dropna()
+            if len(ok) and bool(ok.mod(1).eq(0).all()) and bool(ok.between(19000101, 29991231).all()):
+                df[c] = [None if pd.isna(v) else str(int(v)) for v in conv.tolist()]
+                continue
+        # 兜底: 真 datetime 列
+        if pd.api.types.is_datetime64_any_dtype(s):
+            df[c] = pd.to_datetime(s, errors="coerce").dt.strftime("%Y%m%d")
+    return df
 
 
 def _parse(s: str) -> date:
@@ -258,12 +330,23 @@ class DailyPartitionStore:
              安全路径; 重跑可幂等, 不会因追加造成重复行)
     """
 
-    def __init__(self, table_dir: Path):
+    def __init__(self, table_dir: Path, *, strict_dates: bool = True,
+                 date_cols: list[str] | None = None):
+        """strict_dates: 写入前把日期列收敛为 'YYYYMMDD' 字符串 (默认开)。
+
+        关掉只有一个正当理由: 该目录存的不是 tushare 日期口径数据 (如 ricequant
+        分钟线里 date 列语义不同)。默认开是因为**全新分区**是 dtype 漂移的唯一
+        入口 —— write() 与 merge() 的 else 分支都不做任何对齐, 裸落接口 dtype。
+        """
         self._dir = table_dir
+        self._strict_dates = strict_dates
+        self._date_cols = date_cols
 
     def write(self, trade_date: str, df: pd.DataFrame) -> None:
         partition_dir = self._dir / f"date={trade_date}"
         partition_dir.mkdir(parents=True, exist_ok=True)
+        if df is not None and len(df) and self._strict_dates:
+            df = coerce_date_dtypes(df, self._date_cols)
         pq.write_table(pa.Table.from_pandas(df, preserve_index=False), partition_dir / "data.parquet")
 
     def merge(
@@ -289,6 +372,8 @@ class DailyPartitionStore:
             logger.info(f"  ⚠️ {name or self._dir.name}: 无可写分区数据 ({date_col} 列缺失或空)")
             return 0
         keys = keys or partition_dedup_keys(df, date_col)
+        if self._strict_dates:
+            df = coerce_date_dtypes(df, self._date_cols)
         df = self._align_schema(df, name=name)
         dcol = df[date_col].astype(str).str.replace("-", "").str.slice(0, 8)
         wrote = rows = 0
