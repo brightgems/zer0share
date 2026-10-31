@@ -77,7 +77,8 @@ def main() -> int:
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args()
     days = missing_days()
-    log(f"block_trade missing days: {len(days)} ({days[0]}..{days[-1]})")
+    log(f"block_trade missing days: {len(days)}"
+        + (f" ({days[0]}..{days[-1]})" if days else ""))
     if args.dry_run:
         return 0
     ok = empty = fail = 0

@@ -90,7 +90,8 @@ def main() -> int:
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args()
     days = target_days()
-    log(f"share_float target days: {len(days)} ({days[0]}..{days[-1]})")
+    log(f"share_float target days: {len(days)}"
+        + (f" ({days[0]}..{days[-1]})" if days else ""))
     if args.dry_run:
         return 0
     ok = empty = fail = trunc_fixed = 0
