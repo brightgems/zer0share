@@ -36,6 +36,11 @@ def match_dtypes(new: pd.DataFrame, old: pd.DataFrame) -> pd.DataFrame:
 
     现有文件多把 trade_date/日期列存成字符串, 而新下载数据经 clean_df 后会变成
     int64 — 直接 concat 会让同一列混着 int 与 str, 写 parquet 时报 ArrowInvalid。
+
+    注意: 本函数只在"新旧分区都存在"时被调用。**全新分区**走的是 else 分支
+    (merged = grp), dtype 取接口返回值 —— 这正是 dtype 漂移的来源 (同一天某个
+    分区 Int64、另一个 String, 之后全表 glob 扫描直接 SchemaError)。故写入前
+    另由 `coerce_date_dtypes` 强制日期契约, 见下。
     """
     for col in new.columns:
         if col not in old.columns:

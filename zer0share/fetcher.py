@@ -178,12 +178,24 @@ class TushareFetcher:
         return _select_columns_or_empty(df, STK_LIMIT_COLS)
 
     def fetch_share_float(self, trade_date: str) -> pd.DataFrame:
-        """拉取限售股解禁 (按解禁日期查)"""
+        """拉取限售股解禁 (按解禁日期查)
+
+        坑 (2026-11-01 实测): 解禁高峰日真实行数可达 11,000+ (20250604 = 11,253),
+        接口单次封顶 6000 —— 不走 offset 翻页会**静默截断** (本地 24 个分区正好
+        卡在 6000, 无一超过; 而直连同一接口能拿到 11,253)。稀疏事件被截断 =
+        事件研究样本缺失, 会系统性扭曲结论。改走 _fetch_paged。
+        """
         logger.debug(f"拉取限售股解禁: {trade_date}")
-        df = self._pro.share_float(
-            float_date=trade_date,
-            fields=",".join(SHARE_FLOAT_COLS),
-        )
+
+        def fn(offset=None, limit=None):
+            kw = {} if offset is None else {"offset": offset, "limit": limit}
+            return self._pro.share_float(
+                float_date=trade_date,
+                fields=",".join(SHARE_FLOAT_COLS),
+                **kw,
+            )
+
+        df = _fetch_paged(fn, page_size=6000)
         return _select_columns_or_empty(df, SHARE_FLOAT_COLS)
 
     def fetch_block_trade(self, trade_date: str) -> pd.DataFrame:
