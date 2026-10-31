@@ -458,3 +458,11 @@ def scheduler_cmd(action: str) -> None:
     from zer0share.scheduler import start_scheduler
 
     start_scheduler()
+
+
+if __name__ == "__main__":
+    # `python -m zer0share.cli ...` 入口。
+    # 缺这段时模块被 import 后不执行任何命令: 进程静默退出 0、零输出,
+    # 调用方 (cron) 看到 exit=0 以为同步成功 —— 实测 2026-10-21~10-31
+    # 每工作日 16:00 的 sync 全是空跑, zer0share 数据冻结 7 个交易日。
+    cli()
