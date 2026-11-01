@@ -31,10 +31,12 @@ PATIENT_S = float(os.environ.get('SF_PATIENT_S', '45'))
 
 
 def real_missing() -> list[str]:
+    today = time.strftime('%Y-%m-%d')
     con = duckdb.connect('/quantdata/zer0share/db/meta.duckdb', read_only=True)
+    # 上界=今天: trade_cal 含未来日历 (到 2026-12), 否则未来日被算成"缺口" (实测虚报 44 天)
     cal = [str(r[0]).replace('-', '') for r in con.execute(
         "select cal_date from trade_cal where is_open=1 "
-        "and cal_date>='2016-01-01' order by 1").fetchall()]
+        "and cal_date>='2016-01-01' and cal_date<=? order by 1", [today]).fetchall()]
     con.close()
     have = {p.name.split('=')[1] for p in SF.TBL.glob('date=*')}
     empty = set()
