@@ -180,23 +180,113 @@ class TushareFetcher:
     def fetch_share_float(self, trade_date: str) -> pd.DataFrame:
         """拉取限售股解禁 (按解禁日期查)
 
-        坑 (2026-11-01 实测): 解禁高峰日真实行数可达 11,000+ (20250604 = 11,253),
+        坑1 (2026-11-01 实测): 解禁高峰日真实行数可达 11,000+ (20250604 = 11,253),
         接口单次封顶 6000 —— 不走 offset 翻页会**静默截断** (本地 24 个分区正好
         卡在 6000, 无一超过; 而直连同一接口能拿到 11,253)。稀疏事件被截断 =
         事件研究样本缺失, 会系统性扭曲结论。改走 _fetch_paged。
+
+        坑2 (2026-11-02 实测): 端点对 offset 有**硬上限 100,000**, 超过直接
+        返回 `[local_validation] share_float offset must not exceed 100000`。
+        整日翻页到不了 100k 以上的行数: 20240219 真值 102,489 行, 走到
+        offset=100000 时最后一页仍满 -> 整日抛错, 该日永远补不上 (t92 133 天
+        缺口里唯一补不上的非空日)。且整日翻页还会**重复投放**行 —— 同样 100k
+        窗口里唯一整行只有 68,354。
+        对策: ①带 max_offset 护栏, 到顶时抛 OffsetCapReached 而不是把上游
+        validation 错误原样上抛; ②翻页结果按**整行**去重 (同 (ts_code,float_date,
+        holder_name,float_share,share_type) 可以有仅 ann_date 不同的真实多行,
+        所以不能按 5-key 去重); ③超限时按 ts_code 逐票翻页取全 (逐票不会触及
+        100k 上限, 实测 688693/688548/688671 逐票行数与整日一致)。
         """
         logger.debug(f"拉取限售股解禁: {trade_date}")
 
         def fn(offset=None, limit=None):
             kw = {} if offset is None else {"offset": offset, "limit": limit}
-            return self._pro.share_float(
-                float_date=trade_date,
-                fields=",".join(SHARE_FLOAT_COLS),
-                **kw,
-            )
+            last: Exception | None = None
+            for attempt in range(4):
+                try:
+                    return self._pro.share_float(
+                        float_date=trade_date,
+                        fields=",".join(SHARE_FLOAT_COLS),
+                        **kw,
+                    )
+                except Exception as exc:
+                    last = exc
+                    if attempt < 3:
+                        time.sleep(2 * (attempt + 1))
+            raise last if last is not None else RuntimeError("share_float fetch failed")
 
-        df = _fetch_paged(fn, page_size=6000)
-        return _select_columns_or_empty(df, SHARE_FLOAT_COLS)
+        try:
+            df = _fetch_paged(fn, page_size=6000, max_offset=100000)
+            return _select_columns_or_empty(_dedup_rows(df), SHARE_FLOAT_COLS)
+        except OffsetCapReached as exc:
+            logger.warning(f"share_float {trade_date} 整日分页触及 offset 上限 ({exc}); "
+                           "改按 ts_code 逐票翻页")
+        df = self._fetch_share_float_per_ticker(trade_date)
+        return _select_columns_or_empty(_dedup_rows(df), SHARE_FLOAT_COLS)
+
+    def _fetch_share_float_per_ticker(self, trade_date: str) -> pd.DataFrame | None:
+        """整日分页触顶时的回退: 先整日扫一遍拿 ts_code 集合, 再逐票翻页取全。
+
+        整日扫只用于**发现 ticker**, 不参与结果 (它本身行数不全);
+        逐票翻页按 (offset, limit) 严格推进, 每票行数有限 -> 不会触顶。
+        """
+        codes: set[str] = set()
+        off = 0
+        while off <= 100000:
+            page = None
+            for attempt in range(4):
+                try:
+                    page = self._pro.share_float(float_date=trade_date, limit=5000, offset=off)
+                    break
+                except Exception as exc:
+                    if attempt == 3:
+                        logger.warning(f"share_float {trade_date} 扫 ts_code off={off} 放弃: {str(exc)[:100]}")
+                    else:
+                        time.sleep(2 * (attempt + 1))
+            if page is None:
+                break
+            n = len(page)
+            if n:
+                codes |= set(page["ts_code"].tolist())
+            if n < 5000:
+                break
+            off += 5000
+            time.sleep(0.05)
+        if not codes:
+            return None
+        logger.info(f"share_float {trade_date}: 逐票回退覆盖 {len(codes)} 个 ts_code")
+        parts = []
+        for c in sorted(codes):
+            off, rows = 0, []
+            while off <= 100000:
+                page = None
+                for attempt in range(4):
+                    try:
+                        page = self._pro.share_float(
+                            ts_code=c, float_date=trade_date, limit=5000, offset=off)
+                        break
+                    except Exception as exc:
+                        # 上游会间歇报 [application_capacity] / 读超时 —— 逐票量小, 退避重试足够
+                        if attempt == 3:
+                            logger.warning(
+                                f"share_float {trade_date} {c} off={off} 放弃: {str(exc)[:100]}")
+                        else:
+                            time.sleep(2 * (attempt + 1))
+                if page is None:
+                    break
+                n = len(page)
+                if n:
+                    rows.append(page)
+                if n < 5000:
+                    break
+                off += 5000
+                time.sleep(0.05)
+            if rows:
+                parts.append(pd.concat(rows, ignore_index=True))
+            time.sleep(0.05)
+        if not parts:
+            return None
+        return pd.concat(parts, ignore_index=True)
 
     def fetch_block_trade(self, trade_date: str) -> pd.DataFrame:
         """拉取大宗交易 (按交易日查)"""
@@ -601,7 +691,25 @@ def _select_columns_or_empty(df: pd.DataFrame | None, columns: list[str]) -> pd.
     return df[columns]
 
 
-def _fetch_paged(fn, page_size: int = 5000, max_pages: int = 200) -> pd.DataFrame | None:
+def _dedup_rows(df: pd.DataFrame | None) -> pd.DataFrame | None:
+    """整行去重。
+
+    share_float 不能按 (ts_code, float_date) 去重 —— 同一天同一票有多行 (不同
+    持有人/批次), 实测 301533.SZ 单日 13,656 行只有 6,829 个 5-key 组合。
+    但上游分页会**重复投放**同一整行 (100k 窗口内 102,489 行只有 68,354 个唯一
+    5-key, 整行重复更早出现), 所以整行去重是必需的且无损。
+    """
+    if df is None or len(df) == 0:
+        return df
+    return df.drop_duplicates(ignore_index=True)
+
+
+class OffsetCapReached(RuntimeError):
+    """上游 offset 硬上限已到但最后一页仍是满页 —— 分页无法取全, 需更细分片。"""
+
+
+def _fetch_paged(fn, page_size: int = 5000, max_pages: int = 200,
+                 max_offset: int | None = None) -> pd.DataFrame | None:
     """调用 tushare 接口并自动 offset 分页取全量。
 
     tushare 单次返回上限 5000 行。返回行数**正好等于 5000** 时, 无法区分
@@ -610,6 +718,13 @@ def _fetch_paged(fn, page_size: int = 5000, max_pages: int = 200) -> pd.DataFram
 
     因此: 先取一页, 满页则继续 offset 翻页, 直到取不满一页为止。
     对不触及上限的接口 (daily/daily_basic/stk_limit 实测), 不会多发请求。
+
+    max_offset: 有的端点对 offset 设硬上限 (实测 datahubco share_float =
+    100,000, 超过直接返回 `[local_validation] share_float offset must not
+    exceed 100000`)。不设这个护栏时, 大日子会**抛错而不是截断** —— 20240219
+    真实 102,489 行, 走到 offset=102000 就整日拉取失败, 该日永远补不上
+    (2026-11-02 实测: 这是 t92 补漏里唯一补不上的非空日)。到上限后若最后一页
+    仍是满页, 抛 `OffsetCapReached`, 由调用方决定是否换更细的分片策略。
 
     fn 签名: fn(offset=None, limit=None) → DataFrame | None。
     首调用 offset=None (不带 offset/limit 参数), 后续调用带上。
@@ -620,6 +735,10 @@ def _fetch_paged(fn, page_size: int = 5000, max_pages: int = 200) -> pd.DataFram
     parts = [df]
     offset = len(df)
     for _ in range(max_pages - 1):
+        if max_offset is not None and offset > max_offset:
+            raise OffsetCapReached(
+                f"offset cap {max_offset} reached; collected "
+                f"{sum(len(p) for p in parts)} rows")
         nxt = fn(offset=offset, limit=page_size)
         if nxt is None or len(nxt) == 0:
             break
@@ -627,5 +746,9 @@ def _fetch_paged(fn, page_size: int = 5000, max_pages: int = 200) -> pd.DataFram
         if len(nxt) < page_size:
             break
         offset += len(nxt)
+        if max_offset is not None and offset > max_offset:
+            raise OffsetCapReached(
+                f"offset cap {max_offset} reached; last page full "
+                f"(collected {sum(len(p) for p in parts)} rows)")
         time.sleep(0.05)
     return pd.concat(parts, ignore_index=True)
