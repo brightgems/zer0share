@@ -46,21 +46,27 @@ def real_missing() -> list[str]:
 
 
 def one_day(d: str, tries: int) -> str:
-    """返回 'ok' | 'empty' | 'fail'。不 sleep 前台节奏, 失败 sleep 在调用方。"""
+    """返回 'ok' | 'empty' | 'fail'。不 sleep 前台节奏, 失败 sleep 在调用方。
+
+    端点轮换 (2026-11-01 实测): 单个端点对特定日期可能**确定性拒答**
+    (MAIN_URL 对 16/16 样本日全败, settings.toml 端点对同样 16 天 16/16 全成)。
+    故逐端点尝试, 而非在单一端点上等到天亮。
+    """
     for k in range(tries):
-        try:
-            df = SF.FETCHER.fetch_share_float(d)
-            df = df.drop_duplicates() if df is not None and len(df) else df
-            if df is None:
-                raise RuntimeError('fetch returned None')
-            if len(df) == 0:
-                return 'empty'
-            merge_partition('share_float', df, 'float_date')
-            update_meta('share_float', d)
-            return 'ok'
-        except Exception as e:
-            log(f"  {d} try {k+1}/{tries} err: {str(e)[:90]}")
-            time.sleep(PATIENT_S)
+        for f in SF.FETCHERS:
+            try:
+                df = f.fetch_share_float(d)
+                df = df.drop_duplicates() if df is not None and len(df) else df
+                if df is None:
+                    raise RuntimeError('fetch returned None')
+                if len(df) == 0:
+                    return 'empty'
+                merge_partition('share_float', df, 'float_date')
+                update_meta('share_float', d)
+                return 'ok'
+            except Exception as e:
+                log(f"  {d} try {k+1}/{tries} err: {str(e)[:90]}")
+        time.sleep(PATIENT_S)
     return 'fail'
 
 
