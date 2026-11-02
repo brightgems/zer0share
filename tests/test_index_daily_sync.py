@@ -134,6 +134,28 @@ def test_no_cursor_resumes_from_disk_not_first_date(tmp_path):
     assert starts == {"20260814"}, f"应从 20260814 续, got {starts}"
 
 
+def test_max_partition_date_matches_production_dir_type(tmp_path):
+    """`_max_partition_date` 必须在**生产入参形态**下可用。
+
+    排查记录 (避免后人重复踩): 巡检时用 `DailyPartitionStore('/quantdata/...')` 传
+    **str** 探测, 得到 None, 一度误判为 glob 类型缺陷。实测生产链路
+    (`load_config()` -> `cfg.data_dir`) 给的是 **Path** (`PosixPath`), Path.glob 正常,
+    原始实现本就可用。str 形态连 `store.write()` 都会 `str / str` TypeError,
+    不是本仓支持的用法。这里按生产形态 (Path) 断言, 并顺带覆盖 Path 传入。
+    """
+    store_dir = tmp_path / "index" / "index_daily"   # Path, 与 cfg.data_dir 同型
+    store = DailyPartitionStore(store_dir)
+    store.write("20260813", pd.DataFrame({
+        "ts_code": ["000300.SH"], "trade_date": ["20260813"], "close": [1.0]}))
+
+    job = IndexDailySyncJob(fetch=_Fetcher(), store=store)
+    assert job._max_partition_date() == "20260813"
+    # 空目录 -> None (调用方据此回退 first_date)
+    empty = IndexDailySyncJob(fetch=_Fetcher(),
+                              store=DailyPartitionStore(tmp_path / "none"))
+    assert empty._max_partition_date() is None
+
+
 def test_all_fetch_failures_raise_not_silent(tmp_path):
     """全部请求失败必须 raise (不得静默 return), 否则就是'零产出 + exit 0'。"""
     store_dir = tmp_path / "index" / "index_daily"
