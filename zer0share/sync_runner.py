@@ -53,12 +53,17 @@ def run_job_tables(cfg, tables: list[str], *, start_date: str | None = None,
                    end_date: str | None = None,
                    dry_run: bool = False,
                    strict: bool = False,
+                   registry: dict | None = None,
                    pipeline_factory=None) -> tuple[list[str], list[str]]:
     """跑 job 引擎 (zer0share.sync) 负责的表。返回 (成功, 失败)。
 
     pipeline_factory: 可选的 pipeline 工厂 (默认自建)。CLI 传入 zer0share.cli
     的 _make_pipeline, 这样测试可以 patch 该入口, 也让 job 引擎与 CLI 共用
     同一套配置/数据源构造逻辑 ( RiceQuant 开关、notifier 等)。
+
+    registry: dry-run 前置校验用的轻量 registry (见 _lightweight_registry)。
+    调用方有现成的可直接传入, 避免逐表调用时重复构建 —— registry 构建会
+    重跑全部 build_batch_jobs, "fund_nav 默认跳过" 之类的提示会刷屏。
 
     dry_run: Pipeline.run() 原生不支持 dry-run (job 里直接 fetch + 写盘),
     所以在 runner 层拦下: 只打印「将要执行哪些表的哪个日期区间」, 不建
@@ -77,7 +82,7 @@ def run_job_tables(cfg, tables: list[str], *, start_date: str | None = None,
         #      关闭时 build_jobs 返回空, 若不校验会谎报"将执行 N 张")。
         # 这里只读 job 的静态属性, 因此用轻量方式构造 registry —— 不开
         # MetaStore/DuckDB, 也不联网。
-        reg = _lightweight_registry(cfg)
+        reg = registry if registry is not None else _lightweight_registry(cfg)
         missing = [t for t in tables if t not in reg]
         if missing:
             if strict:
@@ -273,11 +278,23 @@ def run_sync(cfg, tables: list[str], *, start_date: str | None = None,
     logger.info(f"统一 sync: 共 {len(canonical)} 张表 "
                 f"(批量取数 {len(batch_tables)} / 逐日快照 {len(job_tables)})")
 
+    # dry-run 走 _lightweight_registry 做前置校验, 构建会重跑全部
+    # build_batch_jobs —— 逐表调用时每张都重建一遍, "fund_nav 默认跳过"
+    # 之类的提示会刷屏。这里懒加载一次, 传给所有 run_job_tables 复用。
+    dry_registry: dict | None = None
+
+    def _dry_registry() -> dict:
+        nonlocal dry_registry
+        if dry_registry is None:
+            dry_registry = _lightweight_registry(cfg)
+        return dry_registry
+
     if job_tables:
         logger.info(f"→ job 引擎: {', '.join(job_tables)}")
         j_done, j_failed = run_job_tables(cfg, job_tables, start_date=start_date,
                                           end_date=end_date, dry_run=dry_run,
                                           strict=strict,
+                                          registry=_dry_registry() if dry_run else None,
                                           pipeline_factory=pipeline_factory)
         report.done.extend(j_done)
         report.failed.extend(j_failed)
@@ -293,6 +310,7 @@ def run_sync(cfg, tables: list[str], *, start_date: str | None = None,
             b_done, b_failed = run_job_tables(cfg, [name], start_date=start_date,
                                               end_date=end_date, dry_run=dry_run,
                                               strict=strict,
+                                              registry=_dry_registry() if dry_run else None,
                                               pipeline_factory=pipeline_factory)
             report.done.extend(b_done)
             report.failed.extend(b_failed)

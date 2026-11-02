@@ -8,6 +8,7 @@ Key API:
   - pipeline._runtime.calendar._today_fn  for injecting today
 """
 from dataclasses import replace
+import datetime as dt
 from unittest.mock import MagicMock, call, patch
 
 import pandas as pd
@@ -16,6 +17,7 @@ import pytest
 from zer0share.pipeline import Pipeline
 from zer0share.sources import DataSources
 from zer0share.sync.calendar import EXCHANGES, ALL_EXCHANGES
+from zer0share.sync.index import _chunk_range
 from zer0share.storage import (
     DailyPartitionStore,
     SnapshotStore,
@@ -710,14 +712,38 @@ def test_sync_ci_member_failure_sends_alert_and_raises(pipeline, cfg, fetcher, n
 # ---------------------------------------------------------------------------
 
 def test_sync_index_daily_fetches_all_codes(pipeline, cfg, fetcher):
+    """每个 code 都必须被请求, 且长区间必须分段 (上游对超长区间返 date_range_too_large)。
+
+    断言口径 (t100 修): 不再校验「单次 19901219~20240102」—— 那正是缺陷本身
+    (上游对该区间恒返 [date_range_too_large], 11 个 code 全抛 -> 静默空跑)。
+    改为校验: ① 11 个 code 全覆盖; ② 请求窗口首尾相接、无缝覆盖 19901219~20240102;
+    ③ 每段不超 3 年。
+    """
     fetcher.fetch_index_daily.return_value = pd.DataFrame()
     pipeline._runtime.calendar._today_fn = lambda: "20240102"
 
     pipeline.run("index_daily")
 
-    assert fetcher.fetch_index_daily.call_count == len(INDEX_DAILY_CODES)
+    calls = fetcher.fetch_index_daily.call_args_list
+    assert calls, "应当发起请求"
+    codes = {c[0][0] for c in calls}
+    assert codes == set(INDEX_DAILY_CODES)
+
+    expected = _chunk_range("19901219", "20240102")
     for ts_code in INDEX_DAILY_CODES:
-        fetcher.fetch_index_daily.assert_any_call(ts_code, "19901219", "20240102")
+        spans = [(c[0][1], c[0][2]) for c in calls if c[0][0] == ts_code]
+        assert spans == expected, f"{ts_code} 窗口与期望分段不一致: {spans}"
+
+    # 分段必须无缝 (闭区间首尾相接)
+    prev_end = None
+    for s, e in expected:
+        d0 = dt.date(int(s[:4]), int(s[4:6]), int(s[6:8]))
+        d1 = dt.date(int(e[:4]), int(e[4:6]), int(e[6:8]))
+        assert (d1 - d0).days <= 3 * 366 + 1
+        if prev_end is not None:
+            assert d0 == prev_end + dt.timedelta(days=1)
+        prev_end = d1
+    assert expected[0][0] == "19901219" and expected[-1][1] == "20240102"
 
 
 def test_sync_index_daily_writes_date_partitions(pipeline, cfg, fetcher):

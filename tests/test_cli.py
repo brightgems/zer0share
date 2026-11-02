@@ -574,6 +574,22 @@ def test_job_tables_raise_on_unregistered_when_strict(tmp_path):
     assert "enabled" in str(exc.value)
 
 
+def test_dry_run_builds_lightweight_registry_once():
+    """批量表逐张 dry-run 时只构建一次 registry, 避免日志刷屏。"""
+    from zer0share import sync_plan as SP
+    from zer0share import sync_runner as SR
+
+    batch = sorted(SP.BULK_TABLES)[:3]
+    fake_reg = {t: MagicMock(supports_date_range=True) for t in batch}
+    cfg = MagicMock()
+
+    with patch.object(SR, "_lightweight_registry", return_value=fake_reg) as build:
+        report = SR.run_sync(cfg, batch, dry_run=True)
+
+    assert report.done == batch
+    build.assert_called_once_with(cfg)
+
+
 def test_quality_check_full_requires_date_range():
     runner = CliRunner()
 
