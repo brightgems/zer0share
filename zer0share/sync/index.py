@@ -1,3 +1,4 @@
+import datetime as dt
 import time
 
 import pandas as pd
@@ -9,8 +10,38 @@ from zer0share.fetcher import INDEX_DAILY_CODES
 from zer0share.storage import DailyPartitionStore, IndexWeightStore
 from zer0share.sync import SyncRuntime
 from zer0share.sync._jobs import CalendarDateSyncJob, SyncJob
+from zer0share.sync._jobs import _RETRY_DELAYS
 
 INDEX_CODES = ["399300.SZ", "000905.SH", "000852.SH"]
+
+
+def _chunk_range(start: str, end: str, *, years: int = 3) -> list[tuple[str, str]]:
+    """把 [start, end] 切成不超 `years` 年的连续子窗口 (闭区间, 无空隙)。
+
+    上游 index_daily 对超长区间返回 `[date_range_too_large] 历史区间超过单次
+    安全范围，请按日期分段` (实测 19901219~2026xxxx 必失败)。分段后每个窗口
+    都落在安全区, 且子窗口首尾相接 -> 不会漏日。
+    """
+    def _p(s: str) -> dt.date:
+        return dt.date(int(s[:4]), int(s[4:6]), int(s[6:8]))
+
+    def _f(d: dt.date) -> str:
+        return d.strftime("%Y%m%d")
+
+    lo, hi = _p(start), _p(end)
+    out: list[tuple[str, str]] = []
+    cur = lo
+    while cur <= hi:
+        try:
+            nxt_end = cur.replace(year=cur.year + years) - dt.timedelta(days=1)
+        except ValueError:            # 2/29
+            nxt_end = cur.replace(year=cur.year + years, day=28) - dt.timedelta(days=1)
+        if nxt_end >= hi:
+            out.append((_f(cur), _f(hi)))
+            break
+        out.append((_f(cur), _f(nxt_end)))
+        cur = nxt_end + dt.timedelta(days=1)
+    return out or [(start, end)]
 
 
 def _index_weight_meta_key(index_code: str) -> str:
@@ -95,11 +126,33 @@ class IndexDailySyncJob(SyncJob):
         self._fetch = fetch
         self._store = store
 
+    def _max_partition_date(self) -> str | None:
+        """磁盘上已有的最大分区日 (无游标时的回退基准)。
+
+        动机 (2026-11-02 实测): index_daily 的 sync_meta 游标**从未写入过**,
+        于是 `start` 每次都回退到 INDEX_DAILY_SPEC.first_date (19901219), 上游
+        `index_daily` 对超长区间直接返回
+        `[date_range_too_large] 历史区间超过单次安全范围，请按日期分段` ->
+        11 个指数全部抛异常 -> all_frames 空 -> 在前置 return 里静默跳过 ->
+        游标仍不写 -> 死循环空跑 (磁盘停在 20260813, 20260814 起 51 个交易日全缺)。
+        无游标时必须看磁盘, 否则游标一丢就退化成全历史请求。
+        """
+        try:
+            parts = [p.name.split("=", 1)[1] for p in self._store._dir.glob("date=*")
+                     if p.name.startswith("date=")]
+        except Exception:
+            return None
+        return max(parts) if parts else None
+
     def run(self, rt: SyncRuntime, start_date=None, end_date=None) -> None:
         today = rt.calendar.today()
         last = rt.meta.get_last_date("index_daily")
 
         if start_date is None:
+            if last is None:
+                # 游标缺失: 从磁盘分区 max 续, 不要退到 first_date (会触发
+                # 上游 date_range_too_large, 见 _max_partition_date 注释)。
+                last = self._max_partition_date()
             start = dateutil.add_days(last, 1) if last else INDEX_DAILY_SPEC.first_date
             end = today
             if start > end:
@@ -111,19 +164,57 @@ class IndexDailySyncJob(SyncJob):
             if start > end:
                 raise ValueError("start_date must be on or before end_date")
 
-        logger.info(f"index_daily 同步开始: {start} ~ {end}, {len(INDEX_DAILY_CODES)} 个指数")
+        # 上游 index_daily 对超长 (start,end) 返回 [date_range_too_large], 必须分段。
+        # 实测: 19901219~2026xxxx 必失败; 20100101~2026xxxx 可成功。
+        # 取远低于边界的 3 年窗口, 保证任何 code/任何网络状态下都落在安全区。
+        windows = _chunk_range(start, end, years=3)
+
+        logger.info(
+            f"index_daily 同步开始: {start} ~ {end}, {len(INDEX_DAILY_CODES)} 个指数, "
+            f"{len(windows)} 个子窗口"
+        )
         all_frames = []
+        errors: list[tuple[str, Exception]] = []
         for ts_code in INDEX_DAILY_CODES:
-            try:
-                df = self._fetch(ts_code, start, end)
+            for (win_start, win_end) in windows:
+                last_exc: Exception | None = None
+                df = None
+                for attempt, delay in enumerate((*_RETRY_DELAYS, None), start=1):
+                    try:
+                        df = self._fetch(ts_code, win_start, win_end)
+                        last_exc = None
+                        break
+                    except Exception as e:  # noqa: BLE001
+                        last_exc = e
+                        if delay is None:
+                            break
+                        logger.warning(
+                            f"index_daily {ts_code} {win_start}~{win_end} "
+                            f"(attempt {attempt}) 重试 in {delay}s: {str(e)[:90]}"
+                        )
+                        time.sleep(delay)
                 time.sleep(0.2)
-                if not df.empty:
+                if last_exc is not None:
+                    logger.error(
+                        f"index_daily {ts_code} {win_start}~{win_end} 拉取失败: {last_exc}"
+                    )
+                    errors.append((f"{ts_code} {win_start}~{win_end}", last_exc))
+                    continue
+                if df is not None and not df.empty:
                     all_frames.append(df)
-            except Exception as e:
-                logger.error(f"index_daily {ts_code} 拉取失败: {e}")
-                rt.notifier.send(f"index_daily 拉取失败\n指数：{ts_code}｜{e}")
 
         if not all_frames:
+            # 区分「上游真的没有数据」与「全部请求都失败」。后者必须 fail-loud:
+            # 原实现两种情形都只打一行 "无数据，跳过" 并 return, 是这条静默空跑
+            # 能持续数周无人发现的直接原因 (cron/调度器只看退出码)。
+            if errors:
+                rt.notifier.send(
+                    f"index_daily 全部拉取失败\n首个错误：{errors[0][0]}｜{errors[0][1]}"
+                )
+                raise RuntimeError(
+                    f"index_daily: {len(errors)} 个 code×窗口 全部拉取失败; "
+                    f"首个: {errors[0][0]} -> {errors[0][1]}"
+                )
             msg = "index_daily 无数据，跳过"
             logger.info(msg)
             rt.notifier.send(msg)
