@@ -8,6 +8,7 @@ SnapshotSyncJob  Single-file snapshot table sync
 import time
 import datetime as dt
 from abc import ABC, abstractmethod
+from pathlib import Path
 from typing import Callable
 
 import pandas as pd
@@ -20,6 +21,76 @@ from zer0share.sync import SyncRuntime
 
 PROGRESS_INTERVAL = 50
 _RETRY_DELAYS = (5, 15, 45)  # seconds between retries
+
+
+def advance_frontier(store, cur: str | None, dates: list[str],
+                     *, allow_rewind: bool = True) -> str | None:
+    """沿 dates 顺序推进游标, 但**只跨过磁盘上确实有分区的日子**。
+
+    动机 (2026-11-03 实测, 全表审计): 原实现无条件 `update_last_date(max(days))`,
+    而 `end` 或 `max(trading_days)` 往往包含**取数失败/上游尚未出数**的日子 —— 那
+    些日子没有落盘分区, 游标却越过它们, 下次 sync 的 `start = last + 1` 便再也不会
+    回头补。结果是"零报错 + 永久空洞": 27 张表的游标都比磁盘 max 新 (daily_kline
+    游标 20261102 / 磁盘只到 20261030, daily_basic 同, fund_daily/fut_daily 同),
+    hk_hold 更创下单表 6 个交易日空洞。上游实测都有数 (daily 20261102 返 5571 行,
+    fund_daily 2187 行, top_list 78 行) —— 纯本地丢了。
+
+    游标语义必须是"已连续覆盖到哪一天", 不是"请求到哪一天"。遇到第一个缺分区
+    的日子就停, 下轮 sync 从那天重来。
+
+    回退分支 (allow_rewind=True, 即自动模式): 存量数据里游标已经**越过**磁盘 max
+    (那正是本缺陷留下的坏状态), 只向前走永远修不回来 —— 先把游标拉回磁盘 max, 再
+    沿 dates 向前推进。
+    allow_rewind=False (显式 --start-date 回补历史区间): 只许前进, 不许把在用游标
+    往回拖 —— 回补 2020 年不该让生产游标退回 2020 (回归 test_..._does_not_rewind_meta)。
+
+    返回新的 frontier (可能等于 cur, 自动模式下也可能比 cur 小)。
+    """
+    if store is None:
+        return cur
+
+    f = cur
+    # 拉回: 游标 > 磁盘 max 说明它越过了没落盘的日子, 必须回退到磁盘真值。
+    if allow_rewind:
+        disk_max = _max_partition_date(store)
+        if f is not None and disk_max is not None and f > disk_max:
+            f = disk_max
+
+    for d in sorted(dates):
+        if not store.exists(d):
+            break
+        if f is None or d > f:
+            f = d
+    return f
+
+
+def _max_partition_date(store) -> str | None:
+    """磁盘上最大的 date= 分区名 (无分区 -> None)。"""
+    try:
+        parts = [p.name.split("=", 1)[1]
+                 for p in Path(store._dir).glob("date=*")
+                 if "=" in p.name]
+    except Exception:  # noqa: BLE001 — 目录不存在/无权限一律当无分区
+        return None
+    return max(parts) if parts else None
+
+
+def reconcile_cursor(store, cursor: str | None) -> str | None:
+    """起跑前校正游标: 游标**越过**磁盘 max 时必须回退到磁盘真值。
+
+    放在 run() 起点而不是只放在收尾, 因为下轮 `start = last + 1` 完全依赖游标 ——
+    游标在 20261102 而磁盘停在 20261030 时, start=20261103, 那些空洞日子永远不进
+    待补清单, 收尾的 advance_frontier 也救不回来 (它只在被请求的日期范围内工作)。
+    """
+    if store is None or cursor is None:
+        return cursor
+    disk_max = _max_partition_date(store)
+    if disk_max is not None and cursor > disk_max:
+        logger.warning(
+            f"游标 {cursor} 越过磁盘 max {disk_max} (历史空洞), 回退游标重补"
+        )
+        return disk_max
+    return cursor
 
 
 def _format_duration(seconds: float) -> str:
@@ -88,6 +159,7 @@ class DailySyncJob(SyncJob):
 
         if start_date is None:
             last = rt.meta.get_last_date(self.spec.name)
+            last = reconcile_cursor(self.store, last)
             start = dateutil.add_days(last, 1) if last is not None else self.spec.first_date
             end = today
             if start > end:
@@ -169,10 +241,6 @@ class DailySyncJob(SyncJob):
             else:
                 empty += 1
 
-            if current_meta is None or trade_date > current_meta:
-                rt.meta.update_last_date(self.spec.name, trade_date)
-                current_meta = trade_date
-
             if (i + 1) % PROGRESS_INTERVAL == 0:
                 processed = i + 1
                 total = len(trading_days)
@@ -185,6 +253,15 @@ class DailySyncJob(SyncJob):
                     f"eta={_estimate_eta(elapsed, processed, total)}"
                 )
 
+        # 游标只跨过磁盘上真有的分区 (见 advance_frontier): 取数失败/上游未出数的
+        # 日子必须把游标卡住, 否则下轮 start=last+1 永久跳过 -> 静默空洞。
+        # allow_rewind 只在自动模式开: 显式 --start-date 回补历史不得把在用游标拖回去。
+        frontier = advance_frontier(self.store, current_meta, trading_days,
+                                    allow_rewind=start_date is None)
+        if frontier is not None and frontier != current_meta:
+            rt.meta.update_last_date(self.spec.name, frontier)
+            current_meta = frontier
+
         total = len(trading_days)
         elapsed = time.monotonic() - started_at
         logger.info(
@@ -196,10 +273,17 @@ class DailySyncJob(SyncJob):
             f"{trading_days[0]} ~ {trading_days[-1]}" if len(trading_days) > 1
             else trading_days[0]
         )
+        uncovered = [d for d in trading_days
+                     if frontier is None or d > frontier]
+        tail = ""
+        if uncovered:
+            tail = (f"\n⚠️ 未落盘 {len(uncovered)} 天 (游标停在 {frontier}): "
+                    f"{uncovered[0]} ~ {uncovered[-1]}｜下轮续补")
         rt.notifier.send(
             f"{self.spec.name} 同步完成\n"
             f"日期：{date_range}\n"
             f"写入 {success} 天 / {total_rows} 条记录｜空 {empty}｜已存在 {skipped_existing}｜耗时 {_format_duration(elapsed)}"
+            f"{tail}"
         )
 
 
@@ -230,6 +314,7 @@ class CalendarDateSyncJob(SyncJob):
         last = rt.meta.get_last_date(self.spec.name)
 
         if start_date is None:
+            last = reconcile_cursor(self.store, last)
             start = dateutil.add_days(last, 1) if last is not None else self.spec.first_date
             end = today
             if start > end:
@@ -254,9 +339,6 @@ class CalendarDateSyncJob(SyncJob):
         for i, ann_date in enumerate(days):
             if self.store.exists(ann_date):
                 skipped_existing += 1
-                if current_meta is None or ann_date > current_meta:
-                    rt.meta.update_last_date(self.spec.name, ann_date)
-                    current_meta = ann_date
                 continue
 
             last_exc: Exception | None = None
@@ -294,10 +376,6 @@ class CalendarDateSyncJob(SyncJob):
             else:
                 empty += 1
 
-            if current_meta is None or ann_date > current_meta:
-                rt.meta.update_last_date(self.spec.name, ann_date)
-                current_meta = ann_date
-
             if (i + 1) % PROGRESS_INTERVAL == 0:
                 processed = i + 1
                 elapsed = time.monotonic() - started_at
@@ -308,6 +386,13 @@ class CalendarDateSyncJob(SyncJob):
                     f"elapsed={_format_duration(elapsed)} "
                     f"eta={_estimate_eta(elapsed, processed, len(days))}"
                 )
+
+        # 同 DailySyncJob: 游标只跨过真落盘的日子 (见 advance_frontier)。
+        frontier = advance_frontier(self.store, current_meta, days,
+                                    allow_rewind=start_date is None)
+        if frontier is not None and frontier != current_meta:
+            rt.meta.update_last_date(self.spec.name, frontier)
+            current_meta = frontier
 
         elapsed = time.monotonic() - started_at
         logger.info(

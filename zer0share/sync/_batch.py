@@ -33,7 +33,12 @@ import zer0share.dateutil as dateutil
 from zer0share.query.repository import DailyTableSpec
 from zer0share.storage import DailyPartitionStore, SnapshotStore
 from zer0share.sync import SyncRuntime
-from zer0share.sync._jobs import SyncJob, PROGRESS_INTERVAL
+from zer0share.sync._jobs import (
+    SyncJob,
+    PROGRESS_INTERVAL,
+    advance_frontier,
+    reconcile_cursor,
+)
 
 # 流式落盘阈值: 每攒够这么多天/行就 merge 一次, 避免长历史回溯
 # (数千天) 时一次中断丢光全部进度。trade_cal 实测单日约 20 行,
@@ -286,8 +291,13 @@ class BatchSyncJob(SyncJob):
         import pandas as pd
         merged = clean_df(pd.concat(dfs, ignore_index=True))
         wrote = self.store.merge(merged, date_col=self.date_col, name=self.spec.name)
-        if rt.meta is not None and days:
-            rt.meta.update_last_date(self.spec.name, max(days))
+        # 游标推进同样只跨过真落盘的日子: days 里失败的/上游未出数的日子没有分区,
+        # 无条件推进会让下轮 start=last+1 永久跳过它们 (见 advance_frontier)。
+        if rt is not None and rt.meta is not None and days:
+            frontier = advance_frontier(self.store, rt.meta.get_last_date(self.spec.name),
+                                        days)
+            if frontier is not None:
+                rt.meta.update_last_date(self.spec.name, frontier)
         logger.info(f"{self.table_name}: 落盘 {wrote} 个分区 ({len(days)} 天请求)")
         return len(days)
 
@@ -383,6 +393,7 @@ class BatchSyncJob(SyncJob):
 
         if start_date is None:
             last = rt.meta.get_last_date(self.spec.name)
+            last = reconcile_cursor(store, last)
             start = dateutil.add_days(last, 1) if last is not None else self.spec.first_date
             end = rt.calendar.today()
             if start > end:
@@ -432,7 +443,12 @@ class BatchSyncJob(SyncJob):
         else:
             df = clean_df(df)
         wrote = store.merge(df, date_col=self.date_col, name=self.spec.name)
-        rt.meta.update_last_date(self.spec.name, end)
+        # 游标只跨过真落盘的日子 (同 _flush): end 常包含上游未出数/取数失败的日子。
+        frontier = advance_frontier(store, rt.meta.get_last_date(self.spec.name),
+                                    self._trading_days(start, end, rt)
+                                    if self.kind == "date" else [end])
+        if frontier is not None:
+            rt.meta.update_last_date(self.spec.name, frontier)
         elapsed = time.monotonic() - started
         msg = (f"{self.spec.name} 同步完成\n"
                f"日期：{start} ~ {end}\n"
