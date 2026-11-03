@@ -1,7 +1,8 @@
 from loguru import logger
 from zer0share.storage import SnapshotStore, DailyPartitionStore
 from zer0share.sync import SyncRuntime
-from zer0share.sync._jobs import SnapshotSyncJob, SyncJob
+from zer0share.sync._jobs import (SnapshotSyncJob, SyncJob, advance_frontier,
+                                  reconcile_cursor)
 from zer0share.catalog import SW_CLASSIFY_SPEC, SW_MEMBER_SPEC, SW_DAILY_SPEC, CI_MEMBER_SPEC
 import zer0share.dateutil as dateutil
 import pandas as pd
@@ -64,8 +65,12 @@ class SwDailySyncJob(SyncJob):
     def run(self, rt: SyncRuntime, start_date=None, end_date=None) -> None:
         today = rt.calendar.today()
         last = rt.meta.get_last_date("sw_daily")
-
-        if start_date is None:
+        auto = start_date is None
+        if auto:
+            # 起跑前校正游标 (与 DailySyncJob 同口径, 见 _jobs.reconcile_cursor):
+            # 游标越过磁盘 max 时必须回退到磁盘真值, 否则 start=last+1 会让
+            # 那些没落盘的日子永远不进待补清单。
+            last = reconcile_cursor(self._store, last)
             start = dateutil.add_days(last, 1) if last else SW_DAILY_SPEC.first_date
             end = today
             if start > end:
@@ -105,7 +110,6 @@ class SwDailySyncJob(SyncJob):
                     continue
 
                 self._store.write(trade_date, df.reset_index(drop=True))
-                rt.meta.update_last_date("sw_daily", trade_date)
                 total_rows += len(df)
                 if first_written is None:
                     first_written = trade_date
@@ -118,6 +122,16 @@ class SwDailySyncJob(SyncJob):
             except Exception as e:
                 logger.error(f"sw_daily {trade_date} 拉取失败: {e}")
                 failed_days.append(trade_date)
+
+        # 游标只跨过磁盘上真有的分区 (advance_frontier, 与 DailySyncJob 同口径)。
+        # 旧实现逐日 update_last_date(trade_date) 会在"这天取数失败/无数据"时仍把
+        # 游标推过去 —— 下轮 start=last+1 再也不回头补, 攒出静默空洞。实测
+        # 2026-11-03: sw_daily 覆盖区间内 1618 个交易日无分区。
+        # 自动模式允许回退 (修历史坏状态); 显式 --start-date 回补不得拖回在用游标。
+        frontier = advance_frontier(self._store, last, trading_days,
+                                    allow_rewind=auto)
+        if frontier is not None and frontier != last:
+            rt.meta.update_last_date("sw_daily", frontier)
 
         date_range = (
             f"{first_written} ~ {last_written}" if success > 1
