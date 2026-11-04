@@ -23,6 +23,9 @@ __pycache__/
 *.py[cod]
 *.pyo
 
+# Test leak: MagicMock cfg.db_path 会被 DuckDB 当文件名建库 (cwd 下 274KB 文件)
+<MagicMock*>
+
 # Test cache
 .pytest_cache/
 .pytest_tmp/
