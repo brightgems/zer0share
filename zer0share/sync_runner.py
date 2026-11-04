@@ -237,6 +237,78 @@ def _run_job_tables_with(pipeline, tables: list[str], *,
     return done, failed
 
 
+def _missing_history_tables(cfg, tables: list[str]) -> list[str]:
+    """找出"本地几乎没数据"的表 —— 未建成 / 半截冻在历史里。
+
+    判据刻意保守 (阈值 MIN_PARTITIONS_FOR_BUILT), 因为误杀一张正常表会让它永远
+    不同步。实测存量形态 (2026-11-04 全表审计):
+      fut_weekly        cursor=None / 6 分区   / 最近 19950526
+      fut_mapping       cursor=None / 474 分区 / 最近 19970320
+      ft_limit          cursor=None / 85 分区  / 最近 20050518
+      fut_holding       cursor=2004-03-31 / 696 分区  / 最近 20041129
+      fut_settle        cursor=2016-12-20 / 1273 分区 / 最近 20170331
+    这些表每晚 `--all` 都要从 first_date/cursor 续补到今天 (2394~7629 个交易日),
+    实测单表就能吃掉数小时 (2026-11-03 那轮 16:00 起跑, 23:37 仍在 sw_daily,
+    批量腿 26 张表一秒没跑)。
+
+    两个条件同时满足才拦:
+      1. 有效起点 (max(游标, 磁盘 max)) 比今天旧 STALE_YEARS 以上
+         —— 排除"刚回补完一小段"或"上游最近才出数"的正常表
+      2. 分区数 < MIN_PARTITIONS_FOR_BUILT
+
+    cursor=None 且磁盘有分区 (如 fut_weekly) 同样要拦: 它每轮从 spec.first_date
+    全历史重扫, 与"半截表"代价完全相同。
+    """
+    from zer0share.storage import MetaStore
+    from pathlib import Path
+    import datetime as _dt
+
+    MIN_PARTITIONS_FOR_BUILT = 2000
+    STALE_YEARS = 1
+    suspects: list[str] = []
+    try:
+        meta = MetaStore(cfg.db_path)
+    except Exception:  # noqa: BLE001 — 拿不到台账就不拦 (宁放过不误杀)
+        return []
+    try:
+        cut = (_dt.date.today() - _dt.timedelta(days=365 * STALE_YEARS)).strftime("%Y%m%d")
+        for t in tables:
+            store_dir = _table_store_dir(cfg, t)
+            if store_dir is None or not store_dir.exists():
+                continue
+            parts = [p.name.split("=", 1)[1] for p in store_dir.glob("date=*")]
+            if not parts:
+                continue          # 完全空的目录: 交给正常冷启动逻辑
+            disk_max = max(parts)
+            last = meta.get_last_date(t)
+            base = disk_max if last is None or last > disk_max else last
+            if len(parts) < MIN_PARTITIONS_FOR_BUILT and base < cut:
+                suspects.append(t)
+        return suspects
+    finally:
+        meta.close()
+
+
+def _table_store_dir(cfg, table: str):
+    """表名 -> date=* 分区目录 (仅覆盖 catalog 里 path_parts 已知的表)。"""
+    from pathlib import Path
+    try:
+        from zer0share import catalog as C
+    except Exception:  # noqa: BLE001
+        return None
+    for attr in dir(C):
+        if not attr.endswith("_SPEC"):
+            continue
+        spec = getattr(C, attr)
+        if getattr(spec, "name", None) != table:
+            continue
+        parts = getattr(spec, "path_parts", None)
+        if not parts:
+            return None
+        return Path(cfg.data_dir).joinpath(*parts)
+    return None
+
+
 def partition_by_engine(tables: list[str]) -> tuple[list[str], list[str]]:
     """把表清单按取数方式分成 (批量取数表, 逐日/快照表)。
 
@@ -288,6 +360,19 @@ def run_sync(cfg, tables: list[str], *, start_date: str | None = None,
         if dry_registry is None:
             dry_registry = _lightweight_registry(cfg)
         return dry_registry
+
+    # 台账闸门: 游标存在但磁盘几乎空 -> 该表"半截冻在历史里"。
+    # 实测 fut_holding 游标 2004-03-31 / 磁盘 696 分区 (最近 20041129),
+    # fut_settle 游标 2016-12-20 / 磁盘 1273 分区 (最纤 20170331) —— 每轮 `--all`
+    # 都从游标续补到今天 (2384~5488 个交易日), 白跑数小时把同批次其它表挤掉。
+    # include_missing=False (默认) 时跳过, 只有显式 --include-missing 才全历史补。
+    if job_tables and not include_missing and not dry_run and start_date is None:
+        skipped_missing = _missing_history_tables(cfg, job_tables)
+        if skipped_missing:
+            logger.info(f"⏭ 跳过未建成表 {skipped_missing}: 本地数据过少, "
+                        f"需 --include-missing 才全历史回补")
+            report.skipped.extend(skipped_missing)
+            job_tables = [t for t in job_tables if t not in skipped_missing]
 
     if job_tables:
         logger.info(f"→ job 引擎: {', '.join(job_tables)}")

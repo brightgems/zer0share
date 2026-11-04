@@ -108,13 +108,14 @@ class TushareFetcher:
         判断"曾上市"的关键。所以必须 offset 分页取全量。
         """
         logger.info("拉取 stock_basic (分页)")
-        df = _fetch_paged(
-            lambda offset=None, limit=None: self._pro.stock_basic(
+        df = _fetch_with_field_split(
+            lambda cols, offset=None, limit=None: self._pro.stock_basic(
                 exchange="",
                 list_status="L,D,P,G",
-                fields=",".join(BASIC_COLS),
+                fields=",".join(cols),
                 **({"limit": limit, "offset": offset} if offset is not None else {}),
-            )
+            ),
+            BASIC_COLS, key_cols=["ts_code"],
         )
         if df is None or len(df) == 0:
             return _select_columns_or_empty(None, BASIC_COLS)
@@ -389,14 +390,18 @@ class TushareFetcher:
         mgr: str | None = None,
     ) -> pd.DataFrame:
         logger.debug("拉取ETF基础信息")
-        df = self._pro.etf_basic(
-            ts_code=ts_code,
-            index_code=index_code,
-            list_date=list_date,
-            list_status=list_status,
-            exchange=exchange,
-            mgr=mgr,
-            fields=",".join(ETF_BASIC_COLS),
+        df = _fetch_with_field_split(
+            lambda cols, offset=None, limit=None: self._pro.etf_basic(
+                ts_code=ts_code,
+                index_code=index_code,
+                list_date=list_date,
+                list_status=list_status,
+                exchange=exchange,
+                mgr=mgr,
+                fields=",".join(cols),
+                **({"limit": limit, "offset": offset} if offset is not None else {}),
+            ),
+            ETF_BASIC_COLS, key_cols=["ts_code"],
         )
         return _select_columns_or_empty(df, ETF_BASIC_COLS)
 
@@ -706,6 +711,72 @@ def _dedup_rows(df: pd.DataFrame | None) -> pd.DataFrame | None:
 
 class OffsetCapReached(RuntimeError):
     """上游 offset 硬上限已到但最后一页仍是满页 —— 分页无法取全, 需更细分片。"""
+
+
+class FieldProjectionCapReached(RuntimeError):
+    """单次请求的 fields 投影超过该端点上限 (实测 stock_basic/etf_basic = 13 列)。
+
+    与行数上限不同, 这是**未文档化的列数上限**: 超出时上游直接抛
+    `[invalid_params] 业务参数缺失或格式不合法`, 与真正参数错误的报错一模一样,
+    所以修复前完全无法区分 (2026-11-03/04 实测: basic/etf_basic/ci_member 三张
+    快照表每晚 16:00 稳定失败, 报的就是这条)。
+    """
+
+
+def _is_field_projection_error(err: BaseException) -> bool:
+    msg = str(err)
+    return "[invalid_params]" in msg and "业务参数" in msg
+
+
+def _fetch_with_field_split(call, columns: list[str], *, key_cols: list[str],
+                            page_size: int = 5000, max_pages: int = 200,
+                            depth: int = 0) -> pd.DataFrame | None:
+    """按列分片取数: 端点对 fields 投影有上限时, 拆成两半各取一次再按键合并。
+
+    call(fields: list[str], offset: int | None, limit: int | None) -> DataFrame
+
+    不硬编码上限值, 而是"整取失败就二分"递归 —— 各端点上限不同 (stock_basic
+    实测 13 列, balancesheet 152 列可一次取), 二分不会误伤能整取的接口。
+    """
+    try:
+        return _fetch_paged(
+            lambda offset=None, limit=None: call(columns, offset, limit),
+            page_size=page_size, max_pages=max_pages,
+        )
+    except FieldProjectionCapReached:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        if not _is_field_projection_error(exc) or len(columns) <= 2 or depth >= 4:
+            raise
+        mid = len(columns) // 2
+        left_cols = columns[:mid]
+        right_cols = (key_cols if all(k in columns[:mid] for k in key_cols) else []) + columns[mid:]
+        logger.warning(
+            f"fields 投影 {len(columns)} 列被上游拒绝, 二分重取 "
+            f"({len(left_cols)}+{len(right_cols)} 列, depth={depth})"
+        )
+        left = _fetch_with_field_split(call, left_cols, key_cols=key_cols,
+                                       page_size=page_size, max_pages=max_pages,
+                                       depth=depth + 1)
+        right = _fetch_with_field_split(call, right_cols, key_cols=key_cols,
+                                        page_size=page_size, max_pages=max_pages,
+                                        depth=depth + 1)
+        if left is None or len(left) == 0:
+            return right
+        if right is None or len(right) == 0:
+            return left
+        merged = left.merge(right, on=key_cols, how="outer", suffixes=("", "__r"))
+        # 右半可能覆盖了部分同名列, 优先保留左半非空、否则取右半
+        for c in list(merged.columns):
+            if c.endswith("__r"):
+                base = c[:-3]
+                if base in merged.columns:
+                    merged[base] = merged[base].where(merged[base].notna(),
+                                                      merged[c])
+                    merged = merged.drop(columns=[c])
+                else:
+                    merged = merged.rename(columns={c: base})
+        return merged
 
 
 def _fetch_paged(fn, page_size: int = 5000, max_pages: int = 200,

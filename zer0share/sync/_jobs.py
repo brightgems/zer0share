@@ -5,6 +5,7 @@ SyncJob          ABC with table_name, supports_date_range, abstract run()
 DailySyncJob     Daily-partitioned table sync (loops over trading days)
 SnapshotSyncJob  Single-file snapshot table sync
 """
+import os
 import time
 import datetime as dt
 from abc import ABC, abstractmethod
@@ -21,6 +22,20 @@ from zer0share.sync import SyncRuntime
 
 PROGRESS_INTERVAL = 50
 _RETRY_DELAYS = (5, 15, 45)  # seconds between retries
+
+# ---- 自动模式的推进预算 (2026-11-04 实测驱动) ---------------------------
+# 背景: 游标修复 (reconcile_cursor/advance_frontier) 之后, "游标卡在第一个空洞"
+# 意味着**每晚都要从那个空洞重新扫到 today**。对 sw_daily (空洞 3581 天, 卡在
+# 20181224) 实测就是每晚 7.6h 全历史重扫, 把同批次其它表全挤掉 (2026-11-03
+# 16:00 那轮: 16:00 起跑, 23:37 仍在 sw_daily, batch 腿 26 张表一秒没跑)。
+#
+# 所以游标语义正确之后, 还必须有"单轮推进上限": 每晚只补前 N 个空洞, 补完即停,
+# 让出时间给其它表; 游标单调前进, 若干轮自然收敛。env 可覆盖 (回补时调大)。
+MAX_AUTO_DAYS_PER_RUN = int(os.environ.get("ZER0SHARE_MAX_AUTO_DAYS", "250"))
+
+# 连续失败/空 N 次即中止本轮: 上游 upstream_pool_exhausted 时逐日重试 6500 天
+# 毫无收益, 只会把整个 sync 窗口吃满。中止后游标停在最后一个真落盘日, 下轮续。
+MAX_CONSECUTIVE_FAILURES = int(os.environ.get("ZER0SHARE_MAX_CONSEC_FAIL", "30"))
 
 
 def advance_frontier(store, cur: str | None, dates: list[str],
@@ -91,6 +106,23 @@ def reconcile_cursor(store, cursor: str | None) -> str | None:
         )
         return disk_max
     return cursor
+
+
+def plan_auto_window(dates: list[str], auto: bool,
+                     budget: int | None = None) -> list[str]:
+    """自动模式下截断本轮要处理的日期清单 (显式区间不动)。
+
+    见 MAX_AUTO_DAYS_PER_RUN 的动机: 游标卡在空洞后, 不截断就是每晚全历史重扫,
+    把同批次其它表挤死。游标只跨过真落盘日, 所以截断不会造出新空洞 —— 下一轮
+    从这里继续。
+    """
+    if not auto or budget is None or len(dates) <= budget:
+        return dates
+    logger.warning(
+        f"自动模式单轮推进上限 {budget} 天: 本轮只处理 {dates[0]}~{dates[budget - 1]}, "
+        f"剩余 {len(dates) - budget} 天留给下一轮"
+    )
+    return dates[:budget]
 
 
 def _format_duration(seconds: float) -> str:
@@ -189,6 +221,9 @@ class DailySyncJob(SyncJob):
                 )
             return
 
+        trading_days = plan_auto_window(trading_days, auto=start_date is None,
+                                        budget=MAX_AUTO_DAYS_PER_RUN)
+
         logger.info(
             f"{self.spec.name}: start {start} ~ {end}, "
             f"trading_days={len(trading_days)}"
@@ -198,6 +233,8 @@ class DailySyncJob(SyncJob):
         total_rows = 0
         empty = 0
         skipped_existing = 0
+        consec_fail = 0
+        aborted = False
         current_meta = rt.meta.get_last_date(self.spec.name)
         started_at = time.monotonic()
 
@@ -235,11 +272,30 @@ class DailySyncJob(SyncJob):
                 self.store.write(trade_date, df)
                 success += 1
                 total_rows += len(df)
+                consec_fail = 0
             elif self.write_empty:
                 self.store.write(trade_date, df if df is not None else pd.DataFrame())
                 empty += 1
+                consec_fail += 1
             else:
                 empty += 1
+                consec_fail += 1
+
+            # 上游整体不可用 (upstream_pool_exhausted / rate_limited) 时逐日空转
+            # 毫无收益: 实测 sw_daily 从 20181225 一路空跑到 6501 天, 7.6h 吃满整个
+            # sync 窗口。连续空/失败到阈值就中止本轮, 游标停在最后真落盘日, 下轮续。
+            if consec_fail >= MAX_CONSECUTIVE_FAILURES:
+                logger.error(
+                    f"{self.spec.name}: 连续 {consec_fail} 天无数据, 本轮提前中止 "
+                    f"(停在 {trade_date}) —— 上游大概率整体不可用, 下轮从游标续"
+                )
+                rt.notifier.send(
+                    f"{self.spec.name} 本轮提前中止\n"
+                    f"连续 {consec_fail} 天无数据｜停在 {trade_date}"
+                )
+                trading_days = trading_days[:i + 1]
+                aborted = True
+                break
 
             if (i + 1) % PROGRESS_INTERVAL == 0:
                 processed = i + 1
@@ -267,6 +323,7 @@ class DailySyncJob(SyncJob):
         logger.info(
             f"{self.spec.name}: done total={total} "
             f"success={success} empty={empty} skipped={skipped_existing} "
+            f"{'ABORTED(consec_empty) ' if aborted else ''}"
             f"elapsed={_format_duration(elapsed)}"
         )
         date_range = (

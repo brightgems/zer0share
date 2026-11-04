@@ -2,7 +2,8 @@ from loguru import logger
 from zer0share.storage import SnapshotStore, DailyPartitionStore
 from zer0share.sync import SyncRuntime
 from zer0share.sync._jobs import (SnapshotSyncJob, SyncJob, advance_frontier,
-                                  reconcile_cursor)
+                                  reconcile_cursor, plan_auto_window,
+                                  MAX_AUTO_DAYS_PER_RUN, MAX_CONSECUTIVE_FAILURES)
 from zer0share.catalog import SW_CLASSIFY_SPEC, SW_MEMBER_SPEC, SW_DAILY_SPEC, CI_MEMBER_SPEC
 import zer0share.dateutil as dateutil
 import pandas as pd
@@ -88,11 +89,15 @@ class SwDailySyncJob(SyncJob):
             logger.info(f"sw_daily {start} ~ {end} 无交易日")
             return
 
+        trading_days = plan_auto_window(trading_days, auto=auto,
+                                        budget=MAX_AUTO_DAYS_PER_RUN)
         logger.info(f"sw_daily 同步开始: {start} ~ {end}, {len(trading_days)} 个交易日")
 
         success = skipped_existing = total_rows = 0
         first_written = last_written = None
         failed_days = []
+        consec_fail = 0
+        aborted = False
 
         for trade_date in trading_days:
             if self._store.exists(trade_date):
@@ -107,6 +112,15 @@ class SwDailySyncJob(SyncJob):
                 if df.empty:
                     logger.warning(f"sw_daily {trade_date} 无数据")
                     failed_days.append(trade_date)
+                    consec_fail += 1
+                    if consec_fail >= MAX_CONSECUTIVE_FAILURES:
+                        logger.error(
+                            f"sw_daily: 连续 {consec_fail} 天无数据, 本轮提前中止 "
+                            f"(停在 {trade_date}) —— 上游大概率整体不可用, 下轮从游标续"
+                        )
+                        trading_days = trading_days[:trading_days.index(trade_date) + 1]
+                        aborted = True
+                        break
                     continue
 
                 self._store.write(trade_date, df.reset_index(drop=True))
@@ -115,6 +129,7 @@ class SwDailySyncJob(SyncJob):
                     first_written = trade_date
                 last_written = trade_date
                 success += 1
+                consec_fail = 0
 
                 if success % 10 == 0:
                     logger.info(f"sw_daily 进度: {success}/{len(trading_days)} 天")
@@ -122,6 +137,15 @@ class SwDailySyncJob(SyncJob):
             except Exception as e:
                 logger.error(f"sw_daily {trade_date} 拉取失败: {e}")
                 failed_days.append(trade_date)
+                consec_fail += 1
+                if consec_fail >= MAX_CONSECUTIVE_FAILURES:
+                    logger.error(
+                        f"sw_daily: 连续 {consec_fail} 天拉取失败, 本轮提前中止 "
+                        f"(停在 {trade_date}), 下轮从游标续"
+                    )
+                    trading_days = trading_days[:trading_days.index(trade_date) + 1]
+                    aborted = True
+                    break
 
         # 游标只跨过磁盘上真有的分区 (advance_frontier, 与 DailySyncJob 同口径)。
         # 旧实现逐日 update_last_date(trade_date) 会在"这天取数失败/无数据"时仍把

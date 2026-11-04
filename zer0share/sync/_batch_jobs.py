@@ -35,7 +35,11 @@ from zer0share.storage import DailyPartitionStore, SnapshotStore
 BATCH_TABLES: dict[str, tuple[str, dict, str]] = {
     # ---- 按日批量 (date=*) ----
     "moneyflow":        ("date", {}, "trade_date"),
-    "margin_detail":    ("date", {}, "trade_date"),
+    # 主端点 tl.kaixin8.top 实测 (2026-11-04): margin_detail 不带 exchange 参数
+    # 只返 ETF 两融 (~2368 行/日, 无个股); 带 exchange=SZSE 返全量合并集
+    # (4485 行/日, 含 000001.SZ / 600519.SH, 与 datahubco 全量集一致)。
+    # 备用端点无此怪癖, 但带该参数两端点均正确 -> 常传。
+    "margin_detail":    ("date", {"exchange": "SZSE"}, "trade_date"),
     "hk_hold":          ("date", {}, "trade_date"),
     "top_list":         ("date", {}, "trade_date"),
     "top_inst":         ("date", {}, "trade_date"),
