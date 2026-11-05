@@ -24,6 +24,7 @@ bulk.write_partitions 里, 现已上移到 storage 层成为所有 writer 的共
 """
 import time
 import datetime as dt
+import os
 from typing import Callable
 
 import pandas as pd
@@ -47,6 +48,32 @@ from zer0share.sync._jobs import (
 BATCH_FLUSH_DAYS = 50
 BATCH_FLUSH_ROWS = 500_000
 HEARTBEAT_SECONDS = 300.0  # 长跑心跳间隔, 避免 50 天窗口内静默像卡死
+
+# 单表单轮时长上限 (秒, env 可覆盖; 0 = 不限)。
+# 动机 (2026-11-06 实测): `run_sync` 的 budget_seconds 只在**表与表之间**判断,
+# 一张表内部跑多久都不管。top10_floatholders (kind=stock, 5921 只 × ~2.5s/只)
+# 单表实测 7500s 仍未过半 -> 整轮 sync 从 11-04 16:00 跑到 11-06 03:16 (35h),
+# 一直占着 meta.duckdb 单写锁, 次日 16:00 的 cron 抢锁, 12 张批量表一秒没跑。
+# 逐只/逐日循环里检查耗时, 超限即收尾落盘 (已取到的部分不丢), 下轮从游标续。
+MAX_TABLE_SECONDS = float(os.environ.get("ZER0SHARE_MAX_TABLE_SECONDS", "3600"))
+
+# 单表上限的运行时覆盖 (run_sync 用「本批剩余预算」收紧它)。
+# 动机: 上面那个常量只是兜底, 真正要保证的是「整轮不超过 budget_seconds」。
+# run_sync 的预算检查只在**表与表之间**, 单表超支就整轮超支 —— 35h 那轮正是
+# 一张 kind=stock 的表 (5921 只 × 2.5s) 把预算彻底架空。
+_CAP_OVERRIDE: float | None = None
+
+
+def set_cap_override(seconds: float | None) -> None:
+    """本轮单表时长上限覆盖 (None = 用 MAX_TABLE_SECONDS)。"""
+    global _CAP_OVERRIDE
+    _CAP_OVERRIDE = seconds
+
+
+def effective_cap() -> float:
+    """当前生效的单表时长上限 (秒; <=0 表示不限)。"""
+    cap = MAX_TABLE_SECONDS if _CAP_OVERRIDE is None else _CAP_OVERRIDE
+    return float(cap)
 
 PAGE_SIZE = 5000        # Tushare 单次上限
 MAX_PAGES = 200         # 单日翻页硬上限 (防死循环)
@@ -213,6 +240,8 @@ class BatchSyncJob(SyncJob):
         self.supports_date_range = supports_date_range
         self.sleep = sleep
         self.extra_params = extra_params or {}
+        # 本轮是否因单表时长上限提前收尾 (供上层区分 DEFERRED 与失败)
+        self._truncated = False
         # trading_days_from(exchange, start, end) -> list[str]; 默认用日历近似
         self._trading_days_from = trading_days_from
 
@@ -269,6 +298,16 @@ class BatchSyncJob(SyncJob):
                     f"落盘 {written_days} 天, {time.monotonic() - started:.0f}s)"
                 )
                 last_beat = time.monotonic()
+            _cap = effective_cap()
+            if _cap > 0 and time.monotonic() - started >= _cap:
+                # 单轮时长兜底: 已取到的批次已流式落盘, 这里只收尾, 不丢进度。
+                # 剩余日期留给下轮 (游标 stop 在最后一个真落盘日)。
+                logger.warning(
+                    f"{self.table_name}: 单表时长上限 {_cap:.0f}s 触发, "
+                    f"停在 {d} ({i + 1}/{len(dates)} 天, 落盘 {written_days} 天), 余量留给下轮"
+                )
+                self._truncated = True
+                break
         summary = ""
         if errs:
             detail = ", ".join(f"{k} x{v}" for k, v in sorted(errs.items(), key=lambda kv: -kv[1]))
@@ -306,6 +345,18 @@ class BatchSyncJob(SyncJob):
         all_dfs, errs, empty = [], {}, 0
         started = time.monotonic()
         for i, code in enumerate(codes):
+            _cap = effective_cap()
+            if _cap > 0 and time.monotonic() - started >= _cap:
+                # 逐只表最容易失控: top10_floatholders 实测 5921 只 × 2.5s ≈ 4h,
+                # 本轮只跑到 3050 只就把整轮 sync 拉到 35h 并占死 DuckDB 锁。
+                # 已取到的行照常落盘 (不丢), 游标不推进 -> 下轮同一窗口重来。
+                logger.warning(
+                    f"{self.table_name}: 单表时长上限 {_cap:.0f}s 触发, "
+                    f"停在 {i}/{len(codes)} 只 (已取 {sum(len(x) for x in all_dfs):,} 行), "
+                    f"游标不推进, 余量留给下轮"
+                )
+                self._truncated = True
+                break
             params = {"ts_code": code, "start_date": start, "end_date": end, **self.extra_params}
             df, err = _fetch_paged(self._pro, self.api_name, params,
                                    paginate=self.paginate, sleep=self.sleep)
@@ -444,11 +495,17 @@ class BatchSyncJob(SyncJob):
             df = clean_df(df)
         wrote = store.merge(df, date_col=self.date_col, name=self.spec.name)
         # 游标只跨过真落盘的日子 (同 _flush): end 常包含上游未出数/取数失败的日子。
-        frontier = advance_frontier(store, rt.meta.get_last_date(self.spec.name),
-                                    self._trading_days(start, end, rt)
-                                    if self.kind == "date" else [end])
-        if frontier is not None:
-            rt.meta.update_last_date(self.spec.name, frontier)
+        # 单表时长上限触发时**绝不推进**: kind=stock 的行集并不覆盖到 end,
+        # 推进游标会让剩余股票永久跳过 (与 2026-11-03 那个"游标越过空洞"同款)。
+        if self._truncated:
+            logger.info(f"{self.spec.name}: 本轮截断, 游标保持 "
+                        f"{rt.meta.get_last_date(self.spec.name)} 不动")
+        else:
+            frontier = advance_frontier(store, rt.meta.get_last_date(self.spec.name),
+                                        self._trading_days(start, end, rt)
+                                        if self.kind == "date" else [end])
+            if frontier is not None:
+                rt.meta.update_last_date(self.spec.name, frontier)
         elapsed = time.monotonic() - started
         msg = (f"{self.spec.name} 同步完成\n"
                f"日期：{start} ~ {end}\n"
@@ -456,6 +513,10 @@ class BatchSyncJob(SyncJob):
         if err:
             msg += f"\n⚠️ {err}"
         logger.info(f"{self.spec.name}: done {wrote} 分区, {elapsed:.0f}s")
+        if self._truncated:
+            # 超时截断不是失败也不是"已完成", 必须让调用方看见, 否则下一轮
+            # 会被当成正常结束 (报告里 done 而无提示)。
+            msg += "\n⏱️ 单表时长上限触发, 未跑完的日期留给下轮"
         rt.notifier.send(msg)
 
     def _trading_days(self, start: str, end: str, rt: SyncRuntime) -> list[str]:

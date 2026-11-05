@@ -169,7 +169,7 @@ SYNC_TABLES = [
 @click.option("--include-missing", is_flag=True, default=False,
               help="也回补本地从未建成的表 (全历史, 极慢)")
 @click.option("--budget-seconds", type=float, default=None,
-              help=f"时间预算秒数 (默认 {bulk_budget_default():.0f})")
+              help=f"批量取数整体时间预算秒数 (默认 {bulk_budget_default():.0f}; 0 = 不限)")
 def sync(
     tables: tuple[str, ...],
     tables_csv: str,
@@ -280,6 +280,17 @@ def sync(
     cfg = load_config(Path("config/settings.toml"))
     init_logger(cfg.log_path)
 
+    # 预算默认值: --budget-seconds 缺省时用 DEFAULT_BUDGET_SECONDS, 0 = 不限。
+    # 历史上 default=None 直接透传 -> 批量腿无任何时长上限, 单轮可跑到 35h
+    # (2026-11-04 16:00 起跑, 11-06 03:14 仍在逐只拉 top10_floatholders),
+    # 吃满 DuckDB 单写锁 -> 次日 16:00 cron 抢锁失败, 数据永久饥饿。
+    # help 一直宣称"默认 780s", 实际未生效 —— 此处补上。
+    eff_budget = budget_seconds
+    if eff_budget is None:
+        eff_budget = bulk_budget_default()
+    if eff_budget <= 0:
+        eff_budget = None
+
     try:
         report = run_sync(
             cfg,
@@ -287,7 +298,7 @@ def sync(
             start_date=start_date,
             end_date=end_date,
             dry_run=dry_run,
-            budget_seconds=budget_seconds,
+            budget_seconds=eff_budget,
             include_missing=include_missing,
             strict=strict,
             pipeline_factory=_make_pipeline,

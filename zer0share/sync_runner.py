@@ -386,17 +386,29 @@ def run_sync(cfg, tables: list[str], *, start_date: str | None = None,
 
     if batch_tables:
         started = time.time()
+        from zer0share.sync import _batch as _B
         for name in batch_tables:
+            elapsed = time.time() - started
             if (budget_seconds is not None and not dry_run
-                    and time.time() - started >= budget_seconds):
+                    and elapsed >= budget_seconds):
                 logger.info(f"⏭ {name}: DEFERRED(budget)")
                 report.skipped.append(name)
                 continue
-            b_done, b_failed = run_job_tables(cfg, [name], start_date=start_date,
-                                              end_date=end_date, dry_run=dry_run,
-                                              strict=strict,
-                                              registry=_dry_registry() if dry_run else None,
-                                              pipeline_factory=pipeline_factory)
+            # 把「本批剩余预算」下发给单表上限: run_sync 的检查点只在表与表之间,
+            # 单表超支就整轮超支 (2026-11-04 那轮 35h 就是一张 kind=stock 的表
+            # 把 780s 预算彻底架空)。剩余预算更小则用它, 保证整轮有界。
+            if budget_seconds is not None and not dry_run:
+                remaining = max(budget_seconds - elapsed, 0.0)
+                _B.set_cap_override(min(_B.MAX_TABLE_SECONDS, remaining)
+                                    if _B.MAX_TABLE_SECONDS > 0 else remaining)
+            try:
+                b_done, b_failed = run_job_tables(cfg, [name], start_date=start_date,
+                                                  end_date=end_date, dry_run=dry_run,
+                                                  strict=strict,
+                                                  registry=_dry_registry() if dry_run else None,
+                                                  pipeline_factory=pipeline_factory)
+            finally:
+                _B.set_cap_override(None)
             report.done.extend(b_done)
             report.failed.extend(b_failed)
 
