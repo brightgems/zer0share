@@ -91,6 +91,9 @@ def _sync_env(pipeline, tmp_path=None):
     cfg = MagicMock()
     cfg.log_path = Path(tmp_path or "/tmp") / "zer0share-test.log"
     cfg.data_dir = str(tmp_path or "/tmp")
+    # db_path 必须是真实路径：MagicMock 对象会被 DuckDB 当成 str(MagicMock) 文件名，
+    # 在 cwd 凭空创建 274KB 垃圾 .duckdb 文件
+    cfg.db_path = Path(tmp_path or "/tmp") / "zer0share-test-meta.duckdb"
 
     patches = [
         patch("zer0share.cli._make_pipeline", return_value=pipeline),
