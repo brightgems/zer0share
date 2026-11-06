@@ -65,6 +65,7 @@ class IndexWeightSyncJob(SyncJob):
 
         success = empty_months = skipped_existing = requests = 0
         coverage_dates = []
+        failures: list[str] = []
 
         for index_code in INDEX_CODES:
             meta_key = _index_weight_meta_key(index_code)
@@ -80,10 +81,31 @@ class IndexWeightSyncJob(SyncJob):
             logger.info(f"index_weight {index_code} 同步开始: {start} ~ {end}, 共 {len(ranges)} 个月度窗口")
             try:
                 for processed, (month_start, month_end) in enumerate(ranges, start=1):
-                    df = self._fetch(index_code, month_start, month_end)
+                    # 重试 (2026-11-06): 同文件 IndexDailySyncJob 早就有 _RETRY_DELAYS,
+                    # 本 job 漏了 —— 单个窗口遇到 upstream_pool_exhausted 就整表 raise,
+                    # 后面所有指数代码 (以及它们本来能推进的游标) 全部丢。
+                    # 实测 2026-11-06 12:15 000905.SH 第 131 个窗口一次抖动即整表失败。
+                    last_exc: Exception | None = None
+                    df = None
+                    for attempt, delay in enumerate((*_RETRY_DELAYS, None), start=1):
+                        try:
+                            df = self._fetch(index_code, month_start, month_end)
+                            last_exc = None
+                            break
+                        except Exception as exc:  # noqa: BLE001 — 由外层统一 raise
+                            last_exc = exc
+                            if delay is None:
+                                break
+                            logger.warning(
+                                f"index_weight {index_code} {month_start}~{month_end} "
+                                f"fetch failed (attempt {attempt}), retry in {delay}s: {exc}"
+                            )
+                            time.sleep(delay)
+                    if last_exc is not None:
+                        raise last_exc
                     requests += 1
                     time.sleep(0.2)
-                    if df.empty:
+                    if df is None or df.empty:
                         empty_months += 1
                     else:
                         for trade_date_value, part in df.groupby("trade_date"):
@@ -103,9 +125,22 @@ class IndexWeightSyncJob(SyncJob):
                 rt.meta.update_last_date(meta_key, frontier)
                 coverage_dates.append(frontier)
             except Exception as e:
-                logger.error(f"index_weight {index_code} 同步失败: {e}")
+                # 单指数失败不再 raise 出整个 job (2026-11-06): 原实现一 raise
+                # 就抛到 run_sync, 后面 INDEX_CODES 全部不跑, 且**游标一个都不写**
+                # —— 于是下一轮又从 first_date 扫 131 个窗口, 再撞同一个抖动日,
+                # 无限重演 (实测 000905.SH / 000852.SH 的 sync_meta 至今无键,
+                # 磁盘停在 20260731, 0831/0930/1030 三期数据上游有而我们没有)。
+                # 现在: 记录失败、保留已写入的数据、继续下一个指数; 全部跑完再按
+                # failures 统一报错 (cron 仍能看到非零), 不让一个指数拖垮其余。
+                logger.error(f"index_weight {index_code} 同步失败 (跳过, 继续其它指数): {e}")
                 rt.notifier.send(f"index_weight 同步失败\n指数：{index_code}｜{e}")
-                raise
+                failures.append(f"{index_code}: {e}")
+                # 失败指数按"仍停在旧游标"计入 coverage, 不能让聚合键 index_weight
+                # 被其它指数推到它的前面 (聚合键是 cheatsheet 用的"全指数覆盖"语义)。
+                prev_last = rt.meta.get_last_date(meta_key)
+                if prev_last is not None:
+                    coverage_dates.append(prev_last)
+                continue
 
         if coverage_dates:
             rt.meta.update_last_date("index_weight", min(coverage_dates))
@@ -117,6 +152,12 @@ class IndexWeightSyncJob(SyncJob):
         )
         logger.info(msg)
         rt.notifier.send(msg)
+        if failures:
+            # 全部指数跑完后统一抛: 让 run_sync/cron 看到失败, 但不阻断其它指数。
+            raise RuntimeError(
+                f"index_weight 部分指数失败 {len(failures)}/{len(INDEX_CODES)}: "
+                + "; ".join(failures)
+            )
 
 
 class IndexDailySyncJob(SyncJob):
