@@ -32,6 +32,20 @@ def month_ranges(start: str, end: str) -> list[tuple[str, str]]:
     return ranges
 
 
+def year_ranges(start: str, end: str) -> list[tuple[str, str]]:
+    """按自然年切片 [start, end] (端点单次区间上限约一年, 见 fetch_trade_cal)。"""
+    s = _parse(start)
+    e = _parse(end)
+    out: list[tuple[str, str]] = []
+    current = date(s.year, 1, 1)
+    while current <= e:
+        year_start = max(s, current)
+        year_end = min(e, date(current.year, 12, 31))
+        out.append((year_start.strftime(_FMT), year_end.strftime(_FMT)))
+        current = date(current.year + 1, 1, 1)
+    return out
+
+
 def week_ranges(start: str, end: str) -> list[tuple[str, str]]:
     s = _parse(start)
     e = _parse(end)

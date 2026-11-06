@@ -37,6 +37,17 @@ TRUNC_MIN_COVERAGE = float(os.environ.get("ZER0SHARE_TRUNC_MIN_COVERAGE", "0.90"
 TRUNC_REF_FLOOR = int(os.environ.get("ZER0SHARE_TRUNC_REF_FLOOR", "500"))
 TRUNC_REF_LOOKBACK = 5
 
+# ---- 空响应探针 (t118, 2026-11-06) -----------------------------------------
+# t115 的残页守卫第一行就是 `df.empty -> return None`, 恰好放过反向形态:
+# 上游对**有数据的交易日**回一个空响应, write_empty=True 的表把它写成"权威空分区",
+# store.exists() 之后每轮整表跳过该日 -> 永久丢失且零报错。
+# 实测: block_trade 20261102/03/04/06 磁盘 0 行, 同 token 直取 86/81/122/49 行;
+# stock_st 20261106 磁盘 0 行直取 197 只; suspend_d 20261106 + 0814/17/18/20/21
+# 磁盘 0 行直取 3/5/5/7/6 行。block_trade 另有 1102/03/04 连 3 天。
+# 判定: 同一 (表, 日期) 连续 N 轮都取到空才接受为"真无数据"(table 天然可能 0 行,
+# 例如确实无大宗交易/无停牌), 计数落 meta.duckdb 跨轮持久。
+EMPTY_CONFIRM_ROUNDS = int(os.environ.get("ZER0SHARE_EMPTY_CONFIRM_ROUNDS", "2"))
+
 
 def _truncated_partition(store, df: pd.DataFrame | None) -> str | None:
     """df 是否为"残页"响应。是则返回原因字符串, 否则 None。
@@ -319,7 +330,8 @@ class DailySyncJob(SyncJob):
             # 命中即按「该日无数据」处理 —— 不落盘、不推游标、计入 consec_fail,
             # 让本轮后续/下一轮重取。
             trunc = _truncated_partition(self.store, df)
-            if trunc is not None:
+            truncated = trunc is not None
+            if truncated:
                 logger.error(
                     f"{self.spec.name}: {trade_date} 上游返回残页 "
                     f"({trunc}) -> 拒绝落盘, 游标不推进"
@@ -331,10 +343,34 @@ class DailySyncJob(SyncJob):
                 success += 1
                 total_rows += len(df)
                 consec_fail = 0
-            elif self.write_empty:
-                self.store.write(trade_date, df if df is not None else pd.DataFrame())
-                empty += 1
-                consec_fail += 1
+                rt.meta.clear_empty_attempt(self.spec.name, trade_date)
+            elif self.write_empty and not truncated:
+                # 空响应探针 (t118, 2026-11-06): 上游对**有数据的交易日**偶发回空,
+                # 且同 token 稍后直取就有数。原实现把这发空响应写成"权威空分区",
+                # 此后 store.exists() 让每轮整表跳过该日 -> 永久丢失 + 零报错。
+                # 实测: block_trade 1102/03/04/06 磁盘 0 行, 直取 86/81/122/49 行;
+                # stock_st 1106 磁盘 0 行直取 197 只; suspend_d 1106 及 0814 等 6 天同。
+                # 这里连续 EMPTY_CONFIRM_ROUNDS 轮都取到空才接受为"真无数据"。
+                # 计数落在 meta.duckdb (empty_probe), 跨轮持久 —— 否则每轮重启都从 1
+                # 开始, 该日永远不接受、游标永远卡住。
+                # 残页 (truncated) 不走这条: 残页是"有数据但残缺", 绝不能写成空分区。
+                attempts = rt.meta.bump_empty_attempt(self.spec.name, trade_date)
+                if attempts < EMPTY_CONFIRM_ROUNDS:
+                    logger.error(
+                        f"{self.spec.name}: {trade_date} 上游返回空 "
+                        f"(第 {attempts}/{EMPTY_CONFIRM_ROUNDS} 轮) -> 暂不落盘, 游标不推进"
+                    )
+                    empty += 1
+                    consec_fail += 1
+                else:
+                    self.store.write(trade_date, pd.DataFrame())
+                    rt.meta.clear_empty_attempt(self.spec.name, trade_date)
+                    logger.info(
+                        f"{self.spec.name}: {trade_date} 连续 {attempts} 轮空 "
+                        f"-> 判定为真无数据, 落空分区并放行游标"
+                    )
+                    empty += 1
+                    consec_fail += 1
             else:
                 empty += 1
                 consec_fail += 1

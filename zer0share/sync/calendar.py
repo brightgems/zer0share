@@ -37,8 +37,9 @@ class TradeCalSyncJob(SyncJob):
         today = rt.calendar.today()
         end = today[:4] + "1231"
         max_dates = []
-        try:
-            for exchange in ALL_EXCHANGES:
+        failed: list[str] = []
+        for exchange in ALL_EXCHANGES:
+            try:
                 existing = read_trade_cal(self._data_dir, exchange)
                 last = str(existing["cal_date"].max()) if not existing.empty else None
                 start = dateutil.add_days(last, 1) if last else TRADE_CAL_FIRST_DATE
@@ -52,16 +53,27 @@ class TradeCalSyncJob(SyncJob):
                     logger.info(f"trade_cal {exchange} 已覆盖到 {last}，无需同步")
                 if not df.empty:
                     max_dates.append(str(df["cal_date"].max()))
-            rt.calendar.load_from_parquet(self._data_dir, ALL_EXCHANGES)
-            if max_dates:
-                rt.meta.update_last_date("trade_cal", min(max_dates))
-            latest = min(max_dates) if max_dates else end
-            logger.info("trade_cal 全部同步完成")
-            rt.notifier.send(f"trade_cal 同步完成\n已覆盖至：{latest}")
-        except Exception as e:
-            logger.error(f"trade_cal 同步失败: {e}")
-            rt.notifier.send(f"trade_cal 同步失败\n{e}")
-            raise
+            except Exception as e:  # noqa: BLE001
+                # 单个交易所失败不得拖垮其余 (t119, 2026-11-06): 原实现把整个 for
+                # 循环包在一个 try 里, GFEX 每轮必炸 -> 后面交易所 + 日历重载 +
+                # update_last_date 全部跳过, trade_cal 游标永久冻结。
+                logger.error(f"trade_cal {exchange} 同步失败: {e}")
+                failed.append(exchange)
+                existing = read_trade_cal(self._data_dir, exchange)
+                if not existing.empty:
+                    max_dates.append(str(existing["cal_date"].max()))
+
+        rt.calendar.load_from_parquet(self._data_dir, ALL_EXCHANGES)
+        if max_dates:
+            rt.meta.update_last_date("trade_cal", min(max_dates))
+        latest = min(max_dates) if max_dates else end
+        logger.info("trade_cal 全部同步完成" + (f" (失败交易所 {failed})" if failed else ""))
+        rt.notifier.send(
+            f"trade_cal 同步完成\n已覆盖至：{latest}"
+            + (f"\n失败交易所：{', '.join(failed)}" if failed else "")
+        )
+        if failed:
+            raise RuntimeError(f"trade_cal 部分交易所失败: {failed}")
 
 
 def build_jobs(cfg, fetcher) -> list[SyncJob]:

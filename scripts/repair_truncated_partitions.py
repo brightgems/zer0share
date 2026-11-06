@@ -45,6 +45,11 @@ import pyarrow as pa  # noqa: E402
 MIN_COVERAGE = 0.90       # 新数据 distinct code 数 / 参照分区 code 数
 MIN_REF_ROWS = 100        # 参照分区行数下限 (太小则比例判定不可靠)
 
+# 比例判据只对"稠密"表成立 (每交易日全市场都有行)。事件型/稀疏表 (block_trade
+# 大宗交易、stock_st、suspend_d、stk_limit) 的 distinct code 数天然逐日大幅波动,
+# 用比例判据会误杀 —— 只要求"新数据行数 > 现有行数"。
+DENSE_TABLES = {"daily_kline", "daily_basic", "adj_factor", "moneyflow"}
+
 FETCHERS = {
     "daily_kline": lambda f, d: f.fetch_daily_kline(d),
     "daily_basic": lambda f, d: f.fetch_daily_basic(d),
@@ -52,6 +57,10 @@ FETCHERS = {
     "stk_limit": lambda f, d: f.fetch_stk_limit(d),
     "stock_st": lambda f, d: f.fetch_stock_st(d),
     "suspend_d": lambda f, d: f.fetch_suspend_d(d),
+    # t118 空响应形态 (磁盘 0 行但上游有数) 也走同一修复工具
+    "block_trade": lambda f, d: f.fetch_block_trade(d),
+    "moneyflow": lambda f, d: f.fetch_moneyflow(d) if hasattr(f, "fetch_moneyflow")
+    else f._pro.moneyflow(trade_date=d),
 }
 
 COL = {
@@ -61,6 +70,8 @@ COL = {
     "stk_limit": "trade_date",
     "stock_st": "trade_date",
     "suspend_d": "trade_date",
+    "block_trade": "trade_date",
+    "moneyflow": "trade_date",
 }
 
 
@@ -95,7 +106,9 @@ def repair(table: str, dates: list[str], data_dir: Path, fetcher, dry_run: bool)
         df = FETCHERS[table](fetcher, d)
         new_rows = 0 if df is None else len(df)
         new_codes = 0 if df is None or "ts_code" not in df.columns else df["ts_code"].nunique()
-        cov = (new_codes / ref_codes) if ref_codes >= MIN_REF_ROWS else None
+        cov = None
+        if table in DENSE_TABLES and ref_codes >= MIN_REF_ROWS:
+            cov = new_codes / ref_codes
         ok = new_rows > 0 and (cov is None or cov >= MIN_COVERAGE)
         logger.info(
             f"{table} {d}: 磁盘 {cur_rows}/{cur_codes}, 新取 {new_rows}/{new_codes}, "

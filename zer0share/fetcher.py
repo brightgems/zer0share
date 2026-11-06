@@ -513,15 +513,50 @@ class TushareFetcher:
         start_date = start_date if start_date is not None else "19900101"
         end_date = end_date if end_date is not None else dateutil.today()
         logger.info(f"拉取交易日历: {exchange} {start_date}~{end_date}")
-        df = self._pro.trade_cal(
-            exchange=exchange,
-            start_date=start_date,
-            end_date=end_date,
-            fields=",".join(TRADE_CAL_COLS),
-        )
-        if df is None or df.empty:
+        # 分段拉取 (t119, 2026-11-06): 端点对 trade_cal 单次区间超 ~1 年就回
+        # [date_range_too_large] (实测 GFEX 20190101~20261231 / 一个年区间内也炸,
+        # 20260101~20261231 通过)。原实现对整段一次性请求, 任何一次超限都抛异常
+        # -> TradeCalSyncJob 的 for 循环被整体中断, 后面交易所与
+        # calendar.load_from_parquet / update_last_date 全部跳过; 而 GFEX 是
+        # ALL_EXCHANGES 的第 8 个 = 每轮必炸, trade_cal 游标因此永久停在旧值。
+        # GFEX 更特殊: 本地 0 行 (上游对该所早期确实无数据), 于是 start 永远是
+        # 19900101 -> 每轮都要求 37 年区间 -> 每轮必炸。
+        # 修法: 按自然年切片, 逐片拉, 单片失败不拖垮其余 (空片也算成功, 只有当
+        # 全部片都失败时才抛)。上游 2020/2021 对 GFEX 确实回 0 行 -> 允许空。
+        frames = []
+        last_err: Exception | None = None
+        for seg_start, seg_end in dateutil.year_ranges(start_date, end_date):
+            try:
+                part = self._pro.trade_cal(
+                    exchange=exchange,
+                    start_date=seg_start,
+                    end_date=seg_end,
+                    fields=",".join(TRADE_CAL_COLS),
+                )
+            except Exception as exc:  # noqa: BLE001 — 单片失败只记录, 不中断
+                last_err = exc
+                logger.warning(f"trade_cal {exchange} {seg_start}~{seg_end} 失败: {exc}")
+                continue
+            if part is not None and not part.empty:
+                frames.append(part)
+        if not frames:
+            if last_err is not None:
+                raise last_err
             return pd.DataFrame(columns=TRADE_CAL_COLS)
+        df = (
+            pd.concat(frames, ignore_index=True)
+            .drop_duplicates(subset=["exchange", "cal_date"], keep="last")
+            .sort_values(["exchange", "cal_date"])
+            .reset_index(drop=True)
+        )
         df["is_open"] = df["is_open"].astype(str).map({"1": True, "0": False}).astype(object)
+        # 空串 -> None (t119): 上游对交易所首日 trade_cal 的 pretrade_date 回 "",
+        # 原样落盘后 DuckDB strptime(CAST(...)) 报 "Could not parse string \"\""
+        # -> 整个 calendar 重载失败 (实测 GFEX 20221222 首两行)。
+        for c in ("cal_date", "pretrade_date"):
+            if c in df.columns:
+                df[c] = [None if v is None or str(v).strip() in ("", "nan", "None") else str(v).strip()
+                         for v in df[c].tolist()]
         return df[TRADE_CAL_COLS]
 
     def fetch_fut_basic(self, exchange: str, fut_type: str = "1") -> pd.DataFrame:

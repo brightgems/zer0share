@@ -58,7 +58,10 @@ def coerce_date_dtypes(df: pd.DataFrame, cols: list[str] | None = None) -> pd.Da
         if c not in df.columns:
             continue
         s = df[c]
-        if s.dtype == "object":
+        # pandas 3.x: 字符串列 dtype 是 `str` / `string`, 不再是 `object` ——
+        # 只判 `== "object"` 会让整段日期收敛逻辑静默失效 (实测: ISO 日期
+        # "2026-10-30" 原样落盘, 分区名却是 20261030, 下游按 8 位串比对全失败)。
+        if pd.api.types.is_string_dtype(s) and not pd.api.types.is_numeric_dtype(s):
             vals = [v for v in s.tolist() if v is not None and str(v).strip() != ""]
             if not vals or not all(pat.match(str(v).strip()) for v in vals):
                 continue
@@ -187,6 +190,23 @@ class MetaStore:
                 updated_at  TIMESTAMP
             )
         """)
+        # 空响应探针 (t118, 2026-11-06): 上游偶发对**有数据的交易日**回空
+        # (实测 block_trade 20261102/03/04/06 磁盘 0 行, 同 token 直取 86/81/122/49 行;
+        #  stock_st 20261106 磁盘 0 行直取 197 只; suspend_d 6 天同)。
+        # 原实现 write_empty=True 的表把空响应直接写成"权威空分区", store.exists()
+        # 让此后每轮跳过该日 -> 永久丢失且零报错 (与 t115 的残页守卫正好互补:
+        # 残页守卫第一行 `df.empty -> return None` 恰好放过这种形态)。
+        # 这里只记"该日连续几轮取到空", 达阈值才接受为真无数据, 计数随建表持久化,
+        # 否则每轮重启都从 1 开始 -> 永远不接受、游标永远卡住。
+        self._conn.execute("""
+            CREATE TABLE IF NOT EXISTS empty_probe (
+                table_name  VARCHAR,
+                trade_date  DATE,
+                attempts    INTEGER,
+                updated_at  TIMESTAMP,
+                PRIMARY KEY (table_name, trade_date)
+            )
+        """)
         self._conn.execute("""
             CREATE TABLE IF NOT EXISTS trade_cal (
                 exchange      VARCHAR,
@@ -212,6 +232,36 @@ class MetaStore:
                 last_date = excluded.last_date,
                 updated_at = excluded.updated_at
         """, [table_name, _parse(last_date), datetime.now(timezone.utc)])
+
+    # ---- 空响应探针 (t118) ------------------------------------------------
+    def bump_empty_attempt(self, table_name: str, trade_date: str) -> int:
+        """该 (表, 日期) 连续取到空响应的轮次 +1, 返回累计值。"""
+        self._conn.execute("""
+            INSERT INTO empty_probe (table_name, trade_date, attempts, updated_at)
+            VALUES (?, ?, 1, ?)
+            ON CONFLICT (table_name, trade_date) DO UPDATE SET
+                attempts = empty_probe.attempts + 1,
+                updated_at = excluded.updated_at
+        """, [table_name, _parse(trade_date), datetime.now(timezone.utc)])
+        row = self._conn.execute(
+            "SELECT attempts FROM empty_probe WHERE table_name = ? AND trade_date = ?",
+            [table_name, _parse(trade_date)]
+        ).fetchone()
+        return int(row[0]) if row else 1
+
+    def empty_attempts(self, table_name: str, trade_date: str) -> int:
+        row = self._conn.execute(
+            "SELECT attempts FROM empty_probe WHERE table_name = ? AND trade_date = ?",
+            [table_name, _parse(trade_date)]
+        ).fetchone()
+        return int(row[0]) if row else 0
+
+    def clear_empty_attempt(self, table_name: str, trade_date: str) -> None:
+        """该日已拿到真数据 -> 清计数 (避免残留让下次空响应直接过关)。"""
+        self._conn.execute(
+            "DELETE FROM empty_probe WHERE table_name = ? AND trade_date = ?",
+            [table_name, _parse(trade_date)]
+        )
 
     def __enter__(self) -> "MetaStore":
         return self
@@ -248,9 +298,12 @@ class MetaStore:
                         is_open,
                         CASE
                             WHEN pretrade_date IS NULL THEN NULL
+                            WHEN TRIM(CAST(pretrade_date AS VARCHAR)) = '' THEN NULL
                             ELSE strptime(CAST(pretrade_date AS VARCHAR), '%Y%m%d')::DATE
                         END AS pretrade_date
                     FROM read_parquet(?)
+                    WHERE cal_date IS NOT NULL
+                      AND TRIM(CAST(cal_date AS VARCHAR)) <> ''
                     """,
                     [str(parquet_path)]
                 )
@@ -347,7 +400,13 @@ class DailyPartitionStore:
         partition_dir.mkdir(parents=True, exist_ok=True)
         if df is not None and len(df) and self._strict_dates:
             df = coerce_date_dtypes(df, self._date_cols)
-        pq.write_table(pa.Table.from_pandas(df, preserve_index=False), partition_dir / "data.parquet")
+        # tmp + os.replace 原子写: 与 merge() 同口径。原实现直写 data.parquet,
+        # 中途中断会留下半截 parquet —— store.exists() 只判文件存在, 该分区
+        # 就永久算"已落盘", 且读端抛错。
+        fp = partition_dir / "data.parquet"
+        tmp = partition_dir / "data.parquet.tmp"
+        pq.write_table(pa.Table.from_pandas(df, preserve_index=False), tmp)
+        os.replace(tmp, fp)
 
     def merge(
         self,

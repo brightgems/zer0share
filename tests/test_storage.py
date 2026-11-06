@@ -246,8 +246,10 @@ def test_write_coerces_date_columns_to_string(tmp_path):
     store.write("20261030", df)
     schema = pq.read_schema(tmp_path / "daily_kline" / "date=20261030" / "data.parquet")
     types = dict(zip(schema.names, [str(t) for t in schema.types]))
-    assert types["trade_date"] == "string"
-    assert types["end_date"] == "string"
+    # pyarrow >= 21 把 pandas 字符串列写成 large_string (语义同 string);
+    # 断言值语义, 不锁死物理类型 —— 否则 pyarrow 升级就假红。
+    assert types["trade_date"] in ("string", "large_string")
+    assert types["end_date"] in ("string", "large_string")
     assert types["close"] == "double"
     assert store.read("20261030").iloc[0]["trade_date"] == "20261030"
 
@@ -260,7 +262,8 @@ def test_merge_coerces_date_columns_on_fresh_partition(tmp_path):
     store.merge(df, date_col="trade_date", keys=["ts_code", "trade_date"], name="mf")
     got = store.read("20261030")
     assert got.iloc[0]["trade_date"] == "20261030"
-    assert str(got["trade_date"].dtype) == "object"
+    # pandas 3.x 读出字符串列的 dtype 名叫 `str` (旧版 `object`) —— 断言语义不是名字
+    assert str(got["trade_date"].dtype) in ("object", "str", "string")
 
 
 def test_coerce_date_dtypes_never_touches_non_date_values(tmp_path):
