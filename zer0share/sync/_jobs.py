@@ -23,6 +23,48 @@ from zer0share.sync import SyncRuntime
 PROGRESS_INTERVAL = 50
 _RETRY_DELAYS = (5, 15, 45)  # seconds between retries
 
+# ---- 残页守卫 (t115, 2026-11-06) -------------------------------------------
+# 上游偶发"半页"响应: 实测 adj_factor 20261103 只回 3 行 (正常 5582)、
+# 20261104 回 6 行; daily_kline 20261104 回满 5000 行 (=被截断, 正常 5572)。
+# 原实现照单落盘, 且 store.exists() 让此后每轮整表跳过该日 -> 残页永久固化,
+# 下游 (复权/前复权换算、指数成分) 静默拿到残缺截面。
+#
+# 判定口径: 新数据 distinct ts_code 数 / 参照 (最近 5 个已落盘分区里最大的
+# code 数) < TRUNC_MIN_COVERAGE 即视为残页。取 max 而非最近一日, 是为了不被
+# "上一个残页分区"带偏。参照 code 数 < TRUNC_REF_FLOOR 时不判 —— suspend_d /
+# stock_st / top_list 这类天然稀疏表不适用比例判据。
+TRUNC_MIN_COVERAGE = float(os.environ.get("ZER0SHARE_TRUNC_MIN_COVERAGE", "0.90"))
+TRUNC_REF_FLOOR = int(os.environ.get("ZER0SHARE_TRUNC_REF_FLOOR", "500"))
+TRUNC_REF_LOOKBACK = 5
+
+
+def _truncated_partition(store, df: pd.DataFrame | None) -> str | None:
+    """df 是否为"残页"响应。是则返回原因字符串, 否则 None。
+
+    只对 DailyPartitionStore 生效 (Snapshot/IndexWeight 不经过逐日循环)。
+    """
+    if df is None or df.empty or "ts_code" not in df.columns:
+        return None
+    new_codes = len(set(df["ts_code"].dropna().astype(str)))
+    ref = 0
+    try:
+        parts = store.partitions()[-TRUNC_REF_LOOKBACK:]
+        for d in parts:
+            c = store.code_count(d)
+            if c and c > ref:
+                ref = c
+    except Exception:  # noqa: BLE001 — 拿不到参照就不拦 (宁放过不误杀)
+        return None
+    # 判据的"稠密"是**表**的属性 (参照分区 code 数), 不是本次响应的属性 ——
+    # 用 new_codes 当门槛会漏掉最典型的情形 (3 行残片 vs 5582 行正常)。
+    if ref < TRUNC_REF_FLOOR:
+        # 稀疏表 (suspend_d / stock_st / top_list) 或冷启动无参照: 不判。
+        return None
+    if new_codes < ref * TRUNC_MIN_COVERAGE:
+        return (f"新 {new_codes} 只 / 参照 {ref} 只 = "
+                f"{new_codes / ref:.3f} < {TRUNC_MIN_COVERAGE}")
+    return None
+
 # ---- 自动模式的推进预算 (2026-11-04 实测驱动) ---------------------------
 # 背景: 游标修复 (reconcile_cursor/advance_frontier) 之后, "游标卡在第一个空洞"
 # 意味着**每晚都要从那个空洞重新扫到 today**。对 sw_daily (空洞 3581 天, 卡在
@@ -267,6 +309,22 @@ class DailySyncJob(SyncJob):
                 raise last_exc
 
             time.sleep(0.2)
+
+            # 残页守卫 (2026-11-06 t115): 上游偶发只回一页残片 (实测 adj_factor
+            # 20261103 回 3 行 / 20261104 回 6 行, daily_kline 20261104 回满页
+            # 5000 行=被截断)。原实现照单落盘 -> 该日分区永久固化 (store.exists
+            # 让次日整表跳过该日), 下游拿到 3 行的复权因子表且零告警。
+            # 判定: 新数据 distinct ts_code 数 < 参照分区(最近已落盘日)的
+            # TRUNC_MIN_COVERAGE; 参照分区太小时不判 (suspend_d 这类天然稀疏表)。
+            # 命中即按「该日无数据」处理 —— 不落盘、不推游标、计入 consec_fail,
+            # 让本轮后续/下一轮重取。
+            trunc = _truncated_partition(self.store, df)
+            if trunc is not None:
+                logger.error(
+                    f"{self.spec.name}: {trade_date} 上游返回残页 "
+                    f"({trunc}) -> 拒绝落盘, 游标不推进"
+                )
+                df = None
 
             if df is not None and not df.empty:
                 self.store.write(trade_date, df)

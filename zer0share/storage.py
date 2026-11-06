@@ -450,6 +450,27 @@ class DailyPartitionStore:
     def exists(self, trade_date: str) -> bool:
         return (self._dir / f"date={trade_date}" / "data.parquet").exists()
 
+    def partitions(self) -> list[str]:
+        """已落盘的 date=* 分区 (升序, 只算真有 data.parquet 的)。"""
+        out = [p.name.split("=", 1)[1] for p in self._dir.glob("date=*")
+               if (p / "data.parquet").exists()]
+        return sorted(out)
+
+    def code_count(self, trade_date: str) -> int | None:
+        """该分区 distinct ts_code 数; 分区不存在或无 ts_code 列返回 None。
+
+        只读一列 —— 用于「残页分区」体检, 不能整分区读进内存 (daily_kline
+        单分区虽小, 但体检每轮要跑多表多日)。
+        """
+        path = self._dir / f"date={trade_date}" / "data.parquet"
+        if not path.exists():
+            return None
+        try:
+            col = pq.read_table(path, columns=["ts_code"]).column("ts_code")
+        except Exception:  # noqa: BLE001 — 无该列的表不参与比例判定
+            return None
+        return len({c for c in col.to_pylist() if c})
+
     def read(self, trade_date: str) -> pd.DataFrame:
         path = self._dir / f"date={trade_date}" / "data.parquet"
         if not path.exists():
