@@ -26,6 +26,7 @@ sys.path.insert(0, "/git/zer0share")
 
 import tushare as ts                                     # noqa: E402
 from zer0share.config import load_config                  # noqa: E402
+from zer0share.schema import FUT_HOLDING_COLS              # noqa: E402
 from zer0share.storage import DailyPartitionStore         # noqa: E402
 
 DATA = Path("/quantdata/zer0share/data")
@@ -78,7 +79,8 @@ def work(p: Path, pro, dry: bool) -> dict:
         return {"date": d, "before": before, "after": before, "skip": True}
     if dry:
         return {"date": d, "before": before, "dry": True}
-    df = paged(pro, "fut_holding", trade_date=d)
+    df = paged(pro, "fut_holding", trade_date=d,
+               fields=",".join(FUT_HOLDING_COLS))
     if df is None or len(df) <= before:
         return {"date": d, "before": before, "after": before, "fail": True}
     df = df.drop_duplicates(ignore_index=True)
