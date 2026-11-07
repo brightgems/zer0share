@@ -31,17 +31,22 @@ from zer0share.fetcher import TushareFetcher              # noqa: E402
 from zer0share.storage import DailyPartitionStore         # noqa: E402
 
 FDATA = Path("/quantdata/zer0share/data/futures")
+DATA_ROOT = Path("/quantdata/zer0share/data")
 OUT = Path("/git/quant_factors/results/t128_backfill_fut_other.json")
 LOCK = threading.Lock()
 ERRS: dict[str, int] = {}
 
-# 表 -> fetcher 方法名
+# 表 -> (fetcher 方法名, 数据根目录)
 FETCHERS = {
-    "fut_settle": "fetch_fut_settle",
-    "fut_mapping": "fetch_fut_mapping",
-    "ft_limit": "fetch_ft_limit",
-    "fut_wsr": "fetch_fut_wsr",
-    "fut_index_daily": "fetch_fut_index_daily",
+    "fut_settle": ("fetch_fut_settle", "futures"),
+    "fut_mapping": ("fetch_fut_mapping", "futures"),
+    "ft_limit": ("fetch_ft_limit", "futures"),
+    "fut_wsr": ("fetch_fut_wsr", "futures"),
+    "fut_index_daily": ("fetch_fut_index_daily", "futures"),
+    "stock_st": ("fetch_stock_st", "stock"),
+    "block_trade": ("fetch_block_trade", "stock"),
+    "suspend_d": ("fetch_suspend_d", "stock"),
+    "stk_holdertrade": ("fetch_stk_holdertrade", "stock"),
 }
 
 
@@ -51,14 +56,14 @@ def rows(p: Path) -> int:
 
 
 def work(table: str, d: str, fetcher, dry: bool) -> dict:
-    tdir = FDATA / table
+    tdir = DATA_ROOT / FETCHERS[table][1] / table
     p = tdir / f"date={d}"
     before = rows(p) if p.exists() else 0
     if before > 0:
         return {"date": d, "skip": True}
     if dry:
         return {"date": d, "dry": True}
-    fn = getattr(fetcher, FETCHERS[table])
+    fn = getattr(fetcher, FETCHERS[table][0])
     df = None
     for a in range(3):
         try:
@@ -79,7 +84,12 @@ def work(table: str, d: str, fetcher, dry: bool) -> dict:
 
 def run_table(table: str, days: list[str], fetcher, workers: int,
               d0: str, d1: str, cap: int | None) -> dict:
-    tdir = FDATA / table
+    tdir = DATA_ROOT / FETCHERS[table][1] / table
+    have = [p.name.split("=", 1)[1] for p in tdir.glob("date=*") if (p / "data.parquet").exists()]
+    # 只在该表自己的覆盖区间内补, 否则会把"表上线前的年份"当缺口去撞上游空响应
+    if have:
+        d0 = max(d0, min(have))
+        d1 = min(d1, max(have))
     todo = [d for d in days if d0 <= d <= d1 and rows(tdir / f"date={d}") == 0]
     if cap:
         todo = todo[:cap]
@@ -128,8 +138,12 @@ def main() -> int:
     report = []
     for t in args.table:
         if args.dry_run:
-            tdir = FDATA / t
-            todo = [d for d in days if args.d0 <= d <= args.d1
+            tdir = DATA_ROOT / FETCHERS[t][1] / t
+            have = [p.name.split("=", 1)[1] for p in tdir.glob("date=*")
+                    if (p / "data.parquet").exists()]
+            lo = max(args.d0, min(have)) if have else args.d0
+            hi = min(args.d1, max(have)) if have else args.d1
+            todo = [d for d in days if lo <= d <= hi
                     and rows(tdir / f"date={d}") == 0]
             report.append({"table": t, "dry": True, "todo": len(todo)})
             print(f"[{t}] dry todo {len(todo)}", flush=True)
