@@ -574,19 +574,61 @@ class TushareFetcher:
         return _select_columns_or_empty(df, FUT_DAILY_COLS)
 
     def fetch_fut_holding(self, trade_date: str) -> pd.DataFrame:
+        """拉取期货持仓排名。
+
+        坑 (2026-11-07 实测): 主端点 fut_holding 单次封顶 **4000** 行 (不是 5000),
+        正常日真值可达 8k~11k (20261106 直取分页 = 10,811 行)。原来一次性调用
+        -> 静默只拿 4000 行 (37%), 且残页守卫 _truncated_partition 按 ts_code 判,
+        本表列名是 `symbol` -> guard 直接 return None, 截断完全看不见。
+        本地 2026 全部 200 个分区**精确等于 4000 行**, 是系统性截断的指纹。
+        改走 _fetch_paged(page_size=4000)。整行去重无损 (实测 10,811 行无重复)。
+        """
         logger.debug(f"拉取期货持仓排名: {trade_date}")
-        df = self._pro.fut_holding(trade_date=trade_date, fields=",".join(FUT_HOLDING_COLS))
-        return _select_columns_or_empty(df, FUT_HOLDING_COLS)
+        df = _fetch_paged(
+            lambda offset=None, limit=None: self._pro.fut_holding(
+                trade_date=trade_date,
+                fields=",".join(FUT_HOLDING_COLS),
+                **({"limit": limit, "offset": offset} if offset is not None else {}),
+            ),
+            page_size=4000,
+        )
+        return _select_columns_or_empty(_dedup_rows(df), FUT_HOLDING_COLS)
 
     def fetch_fut_wsr(self, trade_date: str) -> pd.DataFrame:
+        """拉取期货仓单。
+
+        同 fut_holding: 列名是 `symbol` 而非 `ts_code`, 残页守卫对它失效;
+        20261106 实测 1355 行未触顶, 但触顶日是静默截断。改走 _fetch_paged。
+        """
         logger.debug(f"拉取期货仓单: {trade_date}")
-        df = self._pro.fut_wsr(trade_date=trade_date, fields=",".join(FUT_WSR_COLS))
-        return _select_columns_or_empty(df, FUT_WSR_COLS)
+        df = _fetch_paged(
+            lambda offset=None, limit=None: self._pro.fut_wsr(
+                trade_date=trade_date,
+                fields=",".join(FUT_WSR_COLS),
+                **({"limit": limit, "offset": offset} if offset is not None else {}),
+            ),
+            page_size=4000,
+        )
+        return _select_columns_or_empty(_dedup_rows(df), FUT_WSR_COLS)
 
     def fetch_fut_settle(self, trade_date: str) -> pd.DataFrame:
+        """拉取期货结算参数。
+
+        20261030 本地只有 56 行 (只有中金所) 且 settle 全 null —— 主端点对该日
+        其他 5 个所回空/超时, 属上游问题而非截断 (20261106 直取 898 行=满)。
+        既然行数上限 4000 也可能被触顶 (2026-11 品种数增长), 一并改走分页,
+        满页即翻, 不触顶时只多 0 次请求。
+        """
         logger.debug(f"拉取期货结算参数: {trade_date}")
-        df = self._pro.fut_settle(trade_date=trade_date, fields=",".join(FUT_SETTLE_COLS))
-        return _select_columns_or_empty(df, FUT_SETTLE_COLS)
+        df = _fetch_paged(
+            lambda offset=None, limit=None: self._pro.fut_settle(
+                trade_date=trade_date,
+                fields=",".join(FUT_SETTLE_COLS),
+                **({"limit": limit, "offset": offset} if offset is not None else {}),
+            ),
+            page_size=4000,
+        )
+        return _select_columns_or_empty(_dedup_rows(df), FUT_SETTLE_COLS)
 
     def fetch_fut_mapping(self, trade_date: str) -> pd.DataFrame:
         logger.debug(f"拉取期货主力映射: {trade_date}")

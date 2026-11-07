@@ -142,14 +142,42 @@ def match_dtypes(new: pd.DataFrame, old: pd.DataFrame) -> pd.DataFrame:
     return new
 
 
-def partition_dedup_keys(df: pd.DataFrame, date_col: str) -> list[str]:
-    """分区表业务主键: (ts_code, date_col) 或仅 date_col。
+_NATURAL_CODE_COLS = ("ts_code", "symbol")
+# 同 (code, date) 下仍有多个实体的表: 期货持仓按会员(broker)分行, 仓单按
+# 仓库/品级分行。缺了这些会退化成"每天只剩 1 行"。
+_ENTITY_COLS = ("broker", "fut_name", "warehouse", "wh_id", "grade")
 
-    与 bulk.dedup_keys(new, spec) 等价, 但不依赖 spec dict — storage 层只认识
-    DataFrame 与日期列名。
+
+def partition_dedup_keys(df: pd.DataFrame, date_col: str) -> list[str]:
+    """分区表业务主键。
+
+    原实现只认 `ts_code`, 于是 fut_holding / fut_wsr / fut_weekly_detail 这类
+    列名是 `symbol` 的表退化成**仅按日期去重** —— merge 到已存在分区时整分区
+    塌成 1 行。实测 (2026-11-07, DailyPartitionStore 直测):
+
+        fut_holding 形态 6 行 (2 合约 × 3 会员)
+          merge#1 -> 6 行; merge#2 (重跑幂等) -> **1 行**
+          带正确 keys (trade_date,symbol,broker) -> 6 行
+
+    任何一次重跑/回补都会把该日整分区毁掉, 且日志照样报"✅ 写入", 零告警。
+    修法: ①认 `symbol` 作为代码列; ②同 (code, date) 下仍有多实体的表补上
+    自然键; ③实在找不出键就用**整行**作键 (整行去重永不误合并), 绝不退回
+    成只按日期。
     """
-    keys = (["ts_code"] if "ts_code" in df.columns else []) + \
-           ([date_col] if date_col in df.columns else [])
+    keys: list[str] = []
+    code_col = next((c for c in _NATURAL_CODE_COLS if c in df.columns), None)
+    if code_col is not None:
+        keys.append(code_col)
+        keys.extend(c for c in _ENTITY_COLS if c in df.columns)
+    if date_col in df.columns:
+        keys.append(date_col)
+    if not keys:
+        # 连日期列都没有: 整行去重, 保证不会误合并掉不同实体
+        return list(df.columns)
+    if code_col is None:
+        # 只有日期列 (如 shibor 这类单行/日 的表) 也不该被误合并:
+        # 用整行作键, 语义上等价"完全相同的行才算重复"。
+        return list(df.columns)
     return keys
 
 
@@ -516,19 +544,25 @@ class DailyPartitionStore:
         return sorted(out)
 
     def code_count(self, trade_date: str) -> int | None:
-        """该分区 distinct ts_code 数; 分区不存在或无 ts_code 列返回 None。
+        """该分区 distinct 代码数; 分区不存在或无代码列返回 None。
 
         只读一列 —— 用于「残页分区」体检, 不能整分区读进内存 (daily_kline
         单分区虽小, 但体检每轮要跑多表多日)。
+
+        代码列 (2026-11-07): 原来硬取 ts_code, 期货两张表 (fut_holding /
+        fut_wsr) 的代码列叫 `symbol`, 于是参照恒为 None -> 残页守卫对它们
+        完全失效。改为依次试 ts_code / symbol。
         """
         path = self._dir / f"date={trade_date}" / "data.parquet"
         if not path.exists():
             return None
-        try:
-            col = pq.read_table(path, columns=["ts_code"]).column("ts_code")
-        except Exception:  # noqa: BLE001 — 无该列的表不参与比例判定
-            return None
-        return len({c for c in col.to_pylist() if c})
+        for col_name in ("ts_code", "symbol"):
+            try:
+                col = pq.read_table(path, columns=[col_name]).column(col_name)
+            except Exception:  # noqa: BLE001 — 该列不存在, 试下一个
+                continue
+            return len({c for c in col.to_pylist() if c})
+        return None
 
     def read(self, trade_date: str) -> pd.DataFrame:
         path = self._dir / f"date={trade_date}" / "data.parquet"

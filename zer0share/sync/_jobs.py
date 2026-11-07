@@ -53,10 +53,19 @@ def _truncated_partition(store, df: pd.DataFrame | None) -> str | None:
     """df 是否为"残页"响应。是则返回原因字符串, 否则 None。
 
     只对 DailyPartitionStore 生效 (Snapshot/IndexWeight 不经过逐日循环)。
+
+    代码列 (2026-11-07): 原来硬取 `ts_code`, 但 fut_holding / fut_wsr /
+    fut_weekly_detail 的代码列叫 `symbol` (fut_weekly_detail 干脆没有) ——
+    这些表 guard 直接 return None, 截断完全看不见。实测 fut_holding 主端点
+    单次封顶 4000 行, 2026 全部 200 个分区**精确 4000 行**, 上游真值 10,811,
+    少 63%, 守卫一声没吭。改: 依次试 ts_code / symbol。
     """
-    if df is None or df.empty or "ts_code" not in df.columns:
+    if df is None or df.empty:
         return None
-    new_codes = len(set(df["ts_code"].dropna().astype(str)))
+    code_col = next((c for c in ("ts_code", "symbol") if c in df.columns), None)
+    if code_col is None:
+        return None
+    new_codes = len(set(df[code_col].dropna().astype(str)))
     ref = 0
     try:
         parts = store.partitions()[-TRUNC_REF_LOOKBACK:]
