@@ -421,12 +421,12 @@ def test_fetch_sw_classify_calls_all_levels(mock_pro):
 
     assert list(df.columns) == SW_CLASSIFY_COLS
     assert len(df) == 6
-    mock_pro.index_classify.assert_any_call(level="L1", src="SW2014")
-    mock_pro.index_classify.assert_any_call(level="L2", src="SW2014")
-    mock_pro.index_classify.assert_any_call(level="L3", src="SW2014")
-    mock_pro.index_classify.assert_any_call(level="L1", src="SW2021")
-    mock_pro.index_classify.assert_any_call(level="L2", src="SW2021")
-    mock_pro.index_classify.assert_any_call(level="L3", src="SW2021")
+    mock_pro.index_classify.assert_any_call(level="L1", src="SW2014", fields="index_code,industry_name,level,parent_code,industry_code,is_pub,src")
+    mock_pro.index_classify.assert_any_call(level="L2", src="SW2014", fields="index_code,industry_name,level,parent_code,industry_code,is_pub,src")
+    mock_pro.index_classify.assert_any_call(level="L3", src="SW2014", fields="index_code,industry_name,level,parent_code,industry_code,is_pub,src")
+    mock_pro.index_classify.assert_any_call(level="L1", src="SW2021", fields="index_code,industry_name,level,parent_code,industry_code,is_pub,src")
+    mock_pro.index_classify.assert_any_call(level="L2", src="SW2021", fields="index_code,industry_name,level,parent_code,industry_code,is_pub,src")
+    mock_pro.index_classify.assert_any_call(level="L3", src="SW2021", fields="index_code,industry_name,level,parent_code,industry_code,is_pub,src")
 
 
 def test_fetch_sw_member_iterates_l1_codes(mock_pro):
@@ -494,13 +494,13 @@ def test_fetch_sw_member_iterates_l1_codes(mock_pro):
     assert list(df.columns) == SW_MEMBER_COLS
     assert len(df) == 4
     # SW2014
-    mock_pro.index_member_all.assert_any_call(l1_code="801010.SI", is_new="Y")
-    mock_pro.index_member_all.assert_any_call(l1_code="801010.SI", is_new="N")
-    mock_pro.index_member_all.assert_any_call(l1_code="801030.SI", is_new="Y")
-    mock_pro.index_member_all.assert_any_call(l1_code="801030.SI", is_new="N")
+    mock_pro.index_member_all.assert_any_call(l1_code="801010.SI", is_new="Y", fields="l1_code,l1_name,l2_code,l2_name,l3_code,l3_name,ts_code,name,in_date,out_date,is_new")
+    mock_pro.index_member_all.assert_any_call(l1_code="801010.SI", is_new="N", fields="l1_code,l1_name,l2_code,l2_name,l3_code,l3_name,ts_code,name,in_date,out_date,is_new")
+    mock_pro.index_member_all.assert_any_call(l1_code="801030.SI", is_new="Y", fields="l1_code,l1_name,l2_code,l2_name,l3_code,l3_name,ts_code,name,in_date,out_date,is_new")
+    mock_pro.index_member_all.assert_any_call(l1_code="801030.SI", is_new="N", fields="l1_code,l1_name,l2_code,l2_name,l3_code,l3_name,ts_code,name,in_date,out_date,is_new")
     # SW2021
-    mock_pro.index_member_all.assert_any_call(l1_code="801011.SI", is_new="Y")
-    mock_pro.index_member_all.assert_any_call(l1_code="801011.SI", is_new="N")
+    mock_pro.index_member_all.assert_any_call(l1_code="801011.SI", is_new="Y", fields="l1_code,l1_name,l2_code,l2_name,l3_code,l3_name,ts_code,name,in_date,out_date,is_new")
+    mock_pro.index_member_all.assert_any_call(l1_code="801011.SI", is_new="N", fields="l1_code,l1_name,l2_code,l2_name,l3_code,l3_name,ts_code,name,in_date,out_date,is_new")
 
 
 def test_fetch_sw_member_preserves_date_strings(mock_pro):
@@ -594,10 +594,10 @@ def test_fetch_ci_member_iterates_l1_codes(mock_pro):
 
     assert list(df.columns) == CI_MEMBER_COLS
     assert len(df) == 2
-    mock_pro.ci_index_member.assert_any_call(l1_code="CI005001.CI", is_new="Y")
-    mock_pro.ci_index_member.assert_any_call(l1_code="CI005001.CI", is_new="N")
-    mock_pro.ci_index_member.assert_any_call(l1_code="CI005002.CI", is_new="Y")
-    mock_pro.ci_index_member.assert_any_call(l1_code="CI005002.CI", is_new="N")
+    mock_pro.ci_index_member.assert_any_call(l1_code="CI005001.CI", is_new="Y", fields="l1_code,l1_name,l2_code,l2_name,l3_code,l3_name,ts_code,name,in_date,out_date,is_new")
+    mock_pro.ci_index_member.assert_any_call(l1_code="CI005001.CI", is_new="N", fields="l1_code,l1_name,l2_code,l2_name,l3_code,l3_name,ts_code,name,in_date,out_date,is_new")
+    mock_pro.ci_index_member.assert_any_call(l1_code="CI005002.CI", is_new="Y", fields="l1_code,l1_name,l2_code,l2_name,l3_code,l3_name,ts_code,name,in_date,out_date,is_new")
+    mock_pro.ci_index_member.assert_any_call(l1_code="CI005002.CI", is_new="N", fields="l1_code,l1_name,l2_code,l2_name,l3_code,l3_name,ts_code,name,in_date,out_date,is_new")
 
 
 def test_fetch_ci_member_preserves_date_strings(mock_pro):

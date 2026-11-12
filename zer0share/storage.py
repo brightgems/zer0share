@@ -244,6 +244,43 @@ class MetaStore:
                 PRIMARY KEY (exchange, cal_date)
             )
         """)
+        # kind=stock 批量表的按股断点 (2026-11-12): 单表时长上限截断时记下
+        # (窗口, 停在第几只), 下轮同窗口续传。窗口变了 (游标推进) 旧检查点
+        # 自动失效 (读时比对 start/end)。
+        self._conn.execute("""
+            CREATE TABLE IF NOT EXISTS bulk_ckpt (
+                table_name  VARCHAR PRIMARY KEY,
+                win_start   DATE,
+                win_end     DATE,
+                pos         INTEGER,
+                updated_at  TIMESTAMP
+            )
+        """)
+
+    def get_bulk_ckpt(self, table_name: str, win_start: str, win_end: str) -> int:
+        # 只按 win_start 匹配: kind=stock 的窗口 end=today() 每天在滚, 若把
+        # end 也当校验条件, 检查点每晚自动过期 —— 而截断时游标不推进,
+        # win_start 恰恰是整夜不变的那个量。end 仅记录用。
+        row = self._conn.execute(
+            "SELECT pos FROM bulk_ckpt WHERE table_name = ? AND win_start = ?",
+            [table_name, _parse(win_start)]
+        ).fetchone()
+        return int(row[0]) if row else 0
+
+    def set_bulk_ckpt(self, table_name: str, win_start: str, win_end: str, pos: int) -> None:
+        self._conn.execute("""
+            INSERT INTO bulk_ckpt (table_name, win_start, win_end, pos, updated_at)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT (table_name) DO UPDATE SET
+                win_start = excluded.win_start,
+                win_end = excluded.win_end,
+                pos = excluded.pos,
+                updated_at = excluded.updated_at
+        """, [table_name, _parse(win_start), _parse(win_end), int(pos),
+              datetime.now(timezone.utc)])
+
+    def clear_bulk_ckpt(self, table_name: str) -> None:
+        self._conn.execute("DELETE FROM bulk_ckpt WHERE table_name = ?", [table_name])
 
     def get_last_date(self, table_name: str) -> str | None:
         row = self._conn.execute(

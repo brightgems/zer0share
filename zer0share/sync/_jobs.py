@@ -22,6 +22,14 @@ from zer0share.sync import SyncRuntime
 
 PROGRESS_INTERVAL = 50
 _RETRY_DELAYS = (5, 15, 45)  # seconds between retries
+# 上游 upstream_pool_exhausted 是**对端资源池拥塞** (2026-11 实测: margin 每晚
+# 同点 4 连败 5/15/45s 全撞同一堵墙, 事后直取同一请求却正常返回)。短退避等于
+# 没退 —— 拥塞窗口以分钟计, 用 4 倍阶梯让它过去。
+_POOL_RETRY_DELAYS = (30, 120, 300)
+
+
+def _retry_delays(exc: Exception) -> tuple:
+    return _POOL_RETRY_DELAYS if "pool_exhausted" in str(exc) else _RETRY_DELAYS
 
 # ---- 残页守卫 (t115, 2026-11-06) -------------------------------------------
 # 上游偶发"半页"响应: 实测 adj_factor 20261103 只回 3 行 (正常 5582)、
@@ -318,22 +326,25 @@ class DailySyncJob(SyncJob):
                 continue
 
             last_exc: Exception | None = None
-            for attempt, delay in enumerate((*_RETRY_DELAYS, None), start=1):
+            attempt = 0
+            for attempt in range(1, len(_RETRY_DELAYS) + 2):
                 try:
                     df = self.fetch(trade_date)
                     last_exc = None
                     break
                 except Exception as exc:
                     last_exc = exc
-                    if delay is None:
+                    delays = _retry_delays(exc)
+                    if attempt > len(delays):
                         break
+                    delay = delays[attempt - 1]
                     logger.warning(
                         f"{self.spec.name}: fetch failed on {trade_date} "
                         f"(attempt {attempt}), retry in {delay}s: {exc}"
                     )
                     time.sleep(delay)
             if last_exc is not None:
-                logger.error(f"{self.spec.name}: fetch failed on {trade_date} after {attempt} attempts: {last_exc}")
+                logger.error(f"{self.spec.name}: fetch failed on {trade_date} after {attempt} attempts: {last_exc} (游标: {current_meta})")
                 rt.notifier.send(
                     f"{self.spec.name} 同步失败\n"
                     f"日期：{trade_date}｜{last_exc}"
@@ -514,22 +525,25 @@ class CalendarDateSyncJob(SyncJob):
                 continue
 
             last_exc: Exception | None = None
-            for attempt, delay in enumerate((*_RETRY_DELAYS, None), start=1):
+            attempt = 0
+            for attempt in range(1, len(_RETRY_DELAYS) + 2):
                 try:
                     df = self.fetch(ann_date)
                     last_exc = None
                     break
                 except Exception as exc:
                     last_exc = exc
-                    if delay is None:
+                    delays = _retry_delays(exc)
+                    if attempt > len(delays):
                         break
+                    delay = delays[attempt - 1]
                     logger.warning(
                         f"{self.spec.name}: fetch failed on {ann_date} "
                         f"(attempt {attempt}), retry in {delay}s: {exc}"
                     )
                     time.sleep(delay)
             if last_exc is not None:
-                logger.error(f"{self.spec.name}: fetch failed on {ann_date} after {attempt} attempts: {last_exc}")
+                logger.error(f"{self.spec.name}: fetch failed on {ann_date} after {attempt} attempts: {last_exc} (游标: {current_meta})")
                 rt.notifier.send(
                     f"{self.spec.name} 同步失败\n"
                     f"日期：{ann_date}｜{last_exc}"

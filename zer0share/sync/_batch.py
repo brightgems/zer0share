@@ -340,10 +340,26 @@ class BatchSyncJob(SyncJob):
         logger.info(f"{self.table_name}: 落盘 {wrote} 个分区 ({len(days)} 天请求)")
         return len(days)
 
-    def _fetch_codes(self, codes: list[str], start: str, end: str):
-        """按股票批量拉取 (财报类表: 每只一次请求, 带 start/end 窗口)。"""
+    def _fetch_codes(self, codes: list[str], start: str, end: str,
+                     rt: "SyncRuntime | None" = None):
+        """按股票批量拉取 (财报类表: 每只一次请求, 带 start/end 窗口)。
+
+        按股断点续传 (2026-11-12): kind=stock 在单表时长上限下必然多轮跑完
+        (实测 balancesheet 每晚 261/5923 只, 游标被截断钉死, 连 30 夜啃同一
+        批前 261 只)。截断时把 (窗口, 停在第几只) 记进 meta.bulk_ckpt; 下轮
+        同窗口从断点续。数据落盘是 key 去重 merge (keep=last), 重叠无害;
+        窗口变了 (游标推进) 检查点自动作废。
+        """
         all_dfs, errs, empty = [], {}, 0
         started = time.monotonic()
+        meta = rt.meta if rt is not None else None
+        resume_idx = 0
+        if meta is not None:
+            resume_idx = meta.get_bulk_ckpt(self.table_name, start, end)
+            if resume_idx:
+                logger.info(f"{self.table_name}: 按股续传 {start}~{end}, "
+                            f"跳过前 {resume_idx} 只")
+                codes = codes[resume_idx:]
         for i, code in enumerate(codes):
             _cap = effective_cap()
             if _cap > 0 and time.monotonic() - started >= _cap:
@@ -473,7 +489,7 @@ class BatchSyncJob(SyncJob):
                 logger.info(f"{self.spec.name}: 无股票代码可拉取")
                 return
             logger.info(f"{self.spec.name}: {start}~{end} 需拉 {len(codes)} 只")
-            df, err = self._fetch_codes(codes, start, end)
+            df, err = self._fetch_codes(codes, start, end, rt=rt)
         else:  # quarter
             qs = quarter_ends(start, end)
             if not qs:
@@ -501,6 +517,8 @@ class BatchSyncJob(SyncJob):
             logger.info(f"{self.spec.name}: 本轮截断, 游标保持 "
                         f"{rt.meta.get_last_date(self.spec.name)} 不动")
         else:
+            if self.kind == "stock":
+                rt.meta.clear_bulk_ckpt(self.spec.name)
             frontier = advance_frontier(store, rt.meta.get_last_date(self.spec.name),
                                         self._trading_days(start, end, rt)
                                         if self.kind == "date" else [end])

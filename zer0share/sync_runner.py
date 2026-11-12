@@ -387,6 +387,7 @@ def run_sync(cfg, tables: list[str], *, start_date: str | None = None,
     if batch_tables:
         started = time.time()
         from zer0share.sync import _batch as _B
+        remaining_tables = len(batch_tables)
         for name in batch_tables:
             elapsed = time.time() - started
             if (budget_seconds is not None and not dry_run
@@ -397,10 +398,16 @@ def run_sync(cfg, tables: list[str], *, start_date: str | None = None,
             # 把「本批剩余预算」下发给单表上限: run_sync 的检查点只在表与表之间,
             # 单表超支就整轮超支 (2026-11-04 那轮 35h 就是一张 kind=stock 的表
             # 把 780s 预算彻底架空)。剩余预算更小则用它, 保证整轮有界。
+            # 2026-11-12 公平分配: 旧写法把全部剩余给第一张表, 财报五表
+            # ×5923 只谁排前面谁夜夜吃满预算, 后面 33 张表永远
+            # DEFERRED(budget) 饿死。按「剩余预算/剩余表数」分配, 一轮内
+            # 每张表都能推进一段 (单表有按股断点, 多轮啃完不丢进度)。
             if budget_seconds is not None and not dry_run:
                 remaining = max(budget_seconds - elapsed, 0.0)
-                _B.set_cap_override(min(_B.MAX_TABLE_SECONDS, remaining)
-                                    if _B.MAX_TABLE_SECONDS > 0 else remaining)
+                fair = remaining / max(remaining_tables, 1)
+                _cap = min(_B.MAX_TABLE_SECONDS, remaining, fair)
+                _B.set_cap_override(_cap if _B.MAX_TABLE_SECONDS > 0
+                                    else min(remaining, fair))
             try:
                 b_done, b_failed = run_job_tables(cfg, [name], start_date=start_date,
                                                   end_date=end_date, dry_run=dry_run,
@@ -409,6 +416,7 @@ def run_sync(cfg, tables: list[str], *, start_date: str | None = None,
                                                   pipeline_factory=pipeline_factory)
             finally:
                 _B.set_cap_override(None)
+            remaining_tables -= 1
             report.done.extend(b_done)
             report.failed.extend(b_failed)
 

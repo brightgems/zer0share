@@ -1,4 +1,5 @@
 import datetime as dt
+import os
 from pathlib import Path
 
 import click
@@ -26,7 +27,12 @@ from zer0share.universe import build_universes, build_universes_range
 # 批量取数表的默认时间预算 (秒)。原 bulk 引擎的 DEFAULT_BUDGET_SECONDS
 # 已随 bulk.py 删除, 这里保留同一数值与语义: 超出预算后剩余表不再启动
 # (本次运行视为 DEFERRED, 不算失败), 下次 sync 继续补。
-DEFAULT_BUDGET_SECONDS = 780.0
+# 2026-11-12: 780s -> 5400s。财报五表 × 5923 只的存量 backlog 在 780s 下
+# 永远追不完 (实测 balancesheet 连 30 夜啃同一批 261 只); 配合按股断点
+# 续传 (meta.bulk_ckpt) 与批内公平分配后, 预算是唯一变量。上限选 5400s
+# (16:00 + 1.5h = 17:30 收尾): 19:30 期货 cron 要读 meta.duckdb (独占锁),
+# sync 绝不能拖过它。
+DEFAULT_BUDGET_SECONDS = float(os.environ.get("ZER0SHARE_BUDGET_SECONDS", "5400"))
 
 
 def bulk_budget_default() -> float:

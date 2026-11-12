@@ -561,10 +561,16 @@ class TushareFetcher:
 
     def fetch_fut_basic(self, exchange: str, fut_type: str = "1") -> pd.DataFrame:
         logger.debug(f"拉取期货合约: exchange={exchange}, fut_type={fut_type}")
-        df = self._pro.fut_basic(
-            exchange=exchange,
-            fut_type=fut_type,
-            fields=",".join(FUT_BASIC_COLS),
+        # 主端点 tl.kaixin8.top 对 fields 投影有 13 列上限 (2026-11-12 实测:
+        # 16 列全量报 invalid_params, 13 列返回 696 行)。走二分拆列, 与
+        # basic/etf_basic 同一修法。
+        df = _fetch_with_field_split(
+            lambda cols, offset=None, limit=None: self._pro.fut_basic(
+                exchange=exchange,
+                fut_type=fut_type,
+                fields=",".join(cols),
+            ),
+            FUT_BASIC_COLS, key_cols=["ts_code"],
         )
         return _select_columns_or_empty(df, FUT_BASIC_COLS)
 
@@ -675,7 +681,15 @@ class TushareFetcher:
 
     def fetch_opt_basic(self, exchange: str) -> pd.DataFrame:
         logger.debug(f"拉取期权合约: exchange={exchange}")
-        df = self._pro.opt_basic(exchange=exchange, fields=",".join(OPT_BASIC_COLS))
+        # 同 fut_basic: 主端点 fields 投影 13 列上限 (2026-11-12 实测 19 列挂 /
+        # 12 列返回 12,838 行), 二分拆列。
+        df = _fetch_with_field_split(
+            lambda cols, offset=None, limit=None: self._pro.opt_basic(
+                exchange=exchange,
+                fields=",".join(cols),
+            ),
+            OPT_BASIC_COLS, key_cols=["ts_code"],
+        )
         return _select_columns_or_empty(df, OPT_BASIC_COLS)
 
     def fetch_opt_daily(self, trade_date: str) -> pd.DataFrame:
@@ -697,7 +711,10 @@ class TushareFetcher:
         for src in self.SW_VERSIONS:
             logger.info(f"拉取申万行业分类: {src}")
             for level in ("L1", "L2", "L3"):
-                df = self._pro.index_classify(level=level, src=src)
+                # 主端点 index_classify 不带 fields 直接 invalid_params
+                # (2026-11-12 实测; 显式 6 列 fields 返回 511 行)。
+                df = self._pro.index_classify(level=level, src=src,
+                                              fields=",".join(SW_CLASSIFY_COLS))
                 if df is not None and not df.empty:
                     df["src"] = src
                     frames.append(df)
@@ -709,14 +726,18 @@ class TushareFetcher:
     def fetch_sw_member(self) -> pd.DataFrame:
         frames = []
         for src in self.SW_VERSIONS:
-            l1_df = self._pro.index_classify(level="L1", src=src)
+            l1_df = self._pro.index_classify(level="L1", src=src,
+                                             fields=",".join(SW_CLASSIFY_COLS))
             if l1_df is None or l1_df.empty:
                 continue
             l1_codes = l1_df["index_code"].tolist()
             logger.info(f"拉取申万行业成分({src}): {len(l1_codes)} 个一级行业")
             for l1_code in l1_codes:
                 for is_new in ("Y", "N"):
-                    df = self._pro.index_member_all(l1_code=l1_code, is_new=is_new)
+                    # 主端点 index_member_all 不带 fields 会 invalid_params /
+                    # 列投影超上限 (2026-11-12 实测; 11 列 fields 正常)。
+                    df = self._pro.index_member_all(l1_code=l1_code, is_new=is_new,
+                                                    fields=",".join(SW_MEMBER_COLS))
                     time.sleep(0.2)
                     if df is not None and not df.empty:
                         frames.append(df)
@@ -742,7 +763,11 @@ class TushareFetcher:
         return _select_columns_or_empty(df, SW_DAILY_COLS)
 
     def fetch_ci_member(self) -> pd.DataFrame:
-        initial_df = self._pro.ci_index_member()
+        # 主端点 ci_index_member 不带 fields 时断时续 (2026-11-12 实测同一请求
+        # 6 连 invalid_params / 隔 25s 又 4 成 —— 投影超限与限速伪装混在一起)。
+        # 显式带 11 列 fields (≤13 上限) 稳定返回。
+        _f = ",".join(CI_MEMBER_COLS)
+        initial_df = self._pro.ci_index_member(fields=_f)
         if initial_df is None or initial_df.empty:
             return pd.DataFrame(columns=CI_MEMBER_COLS)
         l1_codes = initial_df["l1_code"].unique().tolist()
@@ -750,7 +775,7 @@ class TushareFetcher:
         frames = []
         for l1_code in l1_codes:
             for is_new in ("Y", "N"):
-                df = self._pro.ci_index_member(l1_code=l1_code, is_new=is_new)
+                df = self._pro.ci_index_member(l1_code=l1_code, is_new=is_new, fields=_f)
                 time.sleep(0.2)
                 if df is not None and not df.empty:
                     frames.append(df)

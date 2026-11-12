@@ -314,3 +314,28 @@ def test_index_weight_store_write_and_exists(tmp_path):
     store.write("399300.SZ", "20240102", df)
     assert store.exists("399300.SZ", "20240102") is True
     assert (tmp_path / "index_weight" / "index_code=399300.SZ" / "date=20240102" / "data.parquet").exists()
+
+
+def test_bulk_ckpt_roundtrip_and_window_invalidation(tmp_path):
+    """kind=stock 按股断点: 同 win_start 续读, 窗口推进后自动失效, clear 即清。"""
+    with MetaStore(tmp_path / "meta.duckdb") as store:
+        assert store.get_bulk_ckpt("balancesheet", "20260101", "20261112") == 0
+        store.set_bulk_ckpt("balancesheet", "20260101", "20261112", 261)
+        # end 每天在滚 (end=today), 只按 win_start 匹配 —— 不同 end 仍命中
+        assert store.get_bulk_ckpt("balancesheet", "20260101", "20261113") == 261
+        # 游标推进 (win_start 变) -> 旧检查点作废
+        assert store.get_bulk_ckpt("balancesheet", "20260930", "20261113") == 0
+        store.clear_bulk_ckpt("balancesheet")
+        assert store.get_bulk_ckpt("balancesheet", "20260101", "20261112") == 0
+        # 重设覆盖同键 (PRIMARY KEY upsert)
+        store.set_bulk_ckpt("balancesheet", "20260101", "20261112", 500)
+        assert store.get_bulk_ckpt("balancesheet", "20260101", "20261112") == 500
+
+
+def test_bulk_ckpt_survives_reopen(tmp_path):
+    """检查点必须跨进程持久 (sync 每晚是新进程)。"""
+    fp = tmp_path / "meta.duckdb"
+    with MetaStore(fp) as store:
+        store.set_bulk_ckpt("income", "20250101", "20261112", 4321)
+    with MetaStore(fp) as store:
+        assert store.get_bulk_ckpt("income", "20250101", "20261112") == 4321
