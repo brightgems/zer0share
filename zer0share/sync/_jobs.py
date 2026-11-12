@@ -49,10 +49,18 @@ TRUNC_REF_LOOKBACK = 5
 EMPTY_CONFIRM_ROUNDS = int(os.environ.get("ZER0SHARE_EMPTY_CONFIRM_ROUNDS", "2"))
 
 
-def _truncated_partition(store, df: pd.DataFrame | None) -> str | None:
+def _truncated_partition(store, df: pd.DataFrame | None,
+                         trade_date: str | None = None) -> str | None:
     """df 是否为"残页"响应。是则返回原因字符串, 否则 None。
 
     只对 DailyPartitionStore 生效 (Snapshot/IndexWeight 不经过逐日循环)。
+
+    参照的时间局部性 (2026-11-12 fut_settle 死锁驱动): 原来参照恒取**磁盘最后
+    5 个分区** —— 回补 2017 年时拿 2026 年横截面当参照, 实测 fut_settle 2017
+    年真实截面 ~297 只 vs 2026 年 898 只 = 0.33 < 0.9, 满屏误判残页 -> 拒收
+    -> 游标永不推进 -> 每晚撞同一堵墙 (上游直取 20170613 就是 297 行, 数据没错)。
+    传入 trade_date 后参照取「不晚于该日的最近 lookback 个分区」, 横截面规模
+    与被检日同时代; 参照 < TRUNC_REF_FLOOR 时不判的规则顺带保护早年稀疏期。
 
     代码列 (2026-11-07): 原来硬取 `ts_code`, 但 fut_holding / fut_wsr /
     fut_weekly_detail 的代码列叫 `symbol` (fut_weekly_detail 干脆没有) ——
@@ -68,7 +76,11 @@ def _truncated_partition(store, df: pd.DataFrame | None) -> str | None:
     new_codes = len(set(df[code_col].dropna().astype(str)))
     ref = 0
     try:
-        parts = store.partitions()[-TRUNC_REF_LOOKBACK:]
+        parts = store.partitions()
+        if trade_date is not None:
+            # 只看被检日**及之前**的分区: 回补历史时未来的横截面不是参照。
+            parts = [p for p in parts if p <= trade_date]
+        parts = parts[-TRUNC_REF_LOOKBACK:]
         for d in parts:
             c = store.code_count(d)
             if c and c > ref:
@@ -338,7 +350,7 @@ class DailySyncJob(SyncJob):
             # TRUNC_MIN_COVERAGE; 参照分区太小时不判 (suspend_d 这类天然稀疏表)。
             # 命中即按「该日无数据」处理 —— 不落盘、不推游标、计入 consec_fail,
             # 让本轮后续/下一轮重取。
-            trunc = _truncated_partition(self.store, df)
+            trunc = _truncated_partition(self.store, df, trade_date)
             truncated = trunc is not None
             if truncated:
                 logger.error(

@@ -98,6 +98,28 @@ def test_coverage_env_override(tmp_path, monkeypatch):
     assert _jobs._truncated_partition(s, _df(600)) is None
 
 
+# ------------------------------------------------- 回补历史的时间局部性 (t 2026-11-12)
+def test_backfill_uses_contemporaneous_reference(tmp_path):
+    """fut_settle 死锁回归: 回补 2017 年时不得拿 2026 年横截面当参照。
+
+    实态: 磁盘 2017 年分区真实 ~297 只, 2026 年分区 898 只。原实现参照恒取
+    磁盘最后 5 个 -> 297/898=0.33 误判残页 -> 游标永远卡 2017 (上游直取
+    20170613 确为 297 行)。传 trade_date 后参照只看该日及之前。
+    """
+    s = _store(tmp_path)
+    for d in ("20170601", "20170602", "20170605"):
+        _write(s, d, 600)
+    for d in ("20261110", "20261111"):
+        _write(s, d, 898)
+    # 2017 年的真实响应 (598 只): 参照 = 2017 年分区 (600) -> 不判
+    assert _jobs._truncated_partition(s, _df(598, "20170613"), "20170613") is None
+    # 同时代真残页 (100 只 vs 参照 600) 仍须拦截
+    assert _jobs._truncated_partition(s, _df(100, "20170613"), "20170613") is not None
+    # 不传 trade_date 保持旧行为 (参照 = 磁盘最后 5 个 = 898) —— 兼容既有调用
+    assert _jobs._truncated_partition(s, _df(598)) is not None
+
+
+
 # ---------------------------------------------------------------- job 级端到端
 def _runtime(tmp_path, today: str = "20261104"):
     """最小 SyncRuntime: 交易日历 fixture + MetaStore。"""
