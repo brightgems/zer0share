@@ -71,11 +71,107 @@ def test_repurchase_uses_window_kind() -> None:
 
 
 def test_monthly_is_fetched_per_stock() -> None:
-    """monthly 拒绝 trade_date 参数 ('ts_code,trade_date 至少输入一个')。"""
+    """[2026-11-14 已废] monthly 曾因探针用 20260101 (周四) 返空被误判「不支持
+    trade_date」而配成逐只拉; 实测 trade_date=20261030 一次返 5654 行 / 47s。
+    现在必须按日拉, 见 test_weekly_and_monthly_are_fetched_by_date。"""
     kind, _extra, date_col = BATCH_TABLES["monthly"]
-    assert kind == "stock", "monthly 必须逐只查, 按日拉会被接口拒绝"
+    assert kind == "date", "monthly 必须按日拉 (上游支持 trade_date, 逐只拉是 7h/表)"
     assert date_col == "trade_date"
     assert _SPECS["monthly"].path_parts == ("stock", "monthly")
+
+
+@pytest.mark.parametrize("table,cadence", [("weekly", "week"), ("monthly", "month")])
+def test_weekly_and_monthly_are_fetched_by_date(table: str, cadence: str) -> None:
+    """weekly/monthly: kind=date + cadence 收敛周期末。
+
+    2026-10 的探针结论「weekly trade_date 返空 -> 只能逐只拉」是探针日期选错
+    (20260101 是周四)。实测 20261113 返 5652 行 / 20s, 20261030 (月) 5654 行 / 47s。
+    逐只拉是 4.5s/只 × 5923 = 7.4h/表, 数学上永远追不上一轮 ~200s 的预算,
+    结果分区永久停在头部几百行。
+    """
+    from zer0share.sync._batch_jobs import CADENCE_TABLES
+
+    kind, _extra, date_col = BATCH_TABLES[table]
+    assert kind == "date", f"{table} 必须按日拉"
+    assert date_col == "trade_date"
+    assert CADENCE_TABLES[table] == cadence
+
+
+def test_cadence_collapses_to_week_and_month_end() -> None:
+    """cadence 收敛: 只保留每周/每月最后一个交易日 (上游只在这些日子出数)。"""
+    from zer0share.sync._batch import _collapse_cadence
+
+    # 20261026(一)~20261030(五) 一整周 + 20261102(一)~20261106(五)
+    days = ["20261026", "20261027", "20261028", "20261029", "20261030",
+            "20261102", "20261103", "20261104", "20261105", "20261106"]
+    assert _collapse_cadence(days, "week") == ["20261030", "20261106"]
+    # 跨月: 10 月最后交易日 20261030, 11 月最后交易日 20261130
+    days2 = ["20261030", "20261102", "20261103", "20261130"]
+    assert _collapse_cadence(days2, "month") == ["20261030", "20261130"]
+    with pytest.raises(ValueError):
+        _collapse_cadence(days, "day")
+
+
+def test_cadence_skips_unfinished_period() -> None:
+    """周期未走完时不能请求: 实测 monthly start=20261031 end=20261114 曾生成
+    20261113 (月中) 并让上游返 0 行, 日志报「接口全部返回空」误导为断供。"""
+    import datetime as _dt
+    from pathlib import Path
+
+    from zer0share.catalog import MONTHLY_SPEC
+    from zer0share.storage import DailyPartitionStore
+    from zer0share.sync._batch import BatchSyncJob
+
+    cal = sorted({f"2026{m:02d}{d:02d}"
+                  for m, d in [(10, 1), (10, 2), (10, 12), (10, 19), (10, 26),
+                               (10, 27), (10, 28), (10, 29), (10, 30),
+                               (11, 2), (11, 3), (11, 10), (11, 13),
+                               (11, 20), (11, 27), (11, 30),
+                               (12, 1), (12, 31)] + [(1, 29)]
+                  if _dt.date(2026, m, d).weekday() < 5}
+                 | {"20270129"})
+
+    job = BatchSyncJob(
+        table_name="monthly", spec=MONTHLY_SPEC, pro=None,
+        store=DailyPartitionStore(Path("/tmp/_nonexistent_monthly")),
+        kind="date", cadence="month",
+        trading_days_from=lambda s, e: [d for d in cal if s <= d <= e],
+    )
+    # 游标在 10 月中, 窗口到 11 月中: 11 月还没走完 -> 只应产出 20261030
+    assert job._cadence_days("20261028", "20261114", rt=None) == ["20261030"]
+    # 窗口到 11 月末 (11 月已走完, 12 月未) -> 10/11 两个月末
+    assert job._cadence_days("20261001", "20261130", rt=None) == ["20261030", "20261130"]
+
+
+def test_cadence_matches_existing_partitions() -> None:
+    """收敛集必须覆盖磁盘上全部既有分区名 —— 否则会请求到上游拿不到数的日子。
+
+    用真实交易日历 (stock/trade_cal) 重算全历史收敛集, 与磁盘分区比对。
+    """
+    from pathlib import Path
+
+    import pyarrow.parquet as pq
+
+    from zer0share.sync._batch import _collapse_cadence
+
+    DATA = Path("/quantdata/zer0share/data/stock")
+    cal_path = DATA / "trade_cal" / "exchange=SSE" / "data.parquet"
+    if not cal_path.exists():
+        pytest.skip("trade_cal 不在本机")
+    cal = pq.read_table(cal_path).to_pandas()
+    cal = cal[cal["is_open"] == True]  # noqa: E712
+    all_days = sorted(str(d) for d in cal["cal_date"])
+
+    for table, cadence in (("weekly", "week"), ("monthly", "month")):
+        tdir = DATA / table
+        if not tdir.exists():
+            pytest.skip(f"{table} 目录不在本机")
+        disk = {p.name.split("=", 1)[1] for p in tdir.glob("date=*")}
+        if not disk:
+            pytest.skip(f"{table} 无分区")
+        derived = set(_collapse_cadence(all_days, cadence))
+        bad = sorted(d for d in disk if d not in derived)
+        assert not bad, f"{table}: 磁盘分区不在周期末收敛集内: {bad[:5]}"
 
 
 def test_weekly_and_monthly_share_path_prefix() -> None:

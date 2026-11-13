@@ -227,6 +227,8 @@ class BatchSyncJob(SyncJob):
         sleep: float = 0.15,
         extra_params: dict | None = None,
         trading_days_from=None,
+        cadence: str | None = None,
+        heal_thin: bool = False,
     ):
         self.table_name = table_name
         self.spec = spec
@@ -244,6 +246,11 @@ class BatchSyncJob(SyncJob):
         self._truncated = False
         # trading_days_from(exchange, start, end) -> list[str]; 默认用日历近似
         self._trading_days_from = trading_days_from
+        # cadence: "week"/"month" 时把交易日收敛成周/月末, 只对这些日子取数
+        # (weekly/monthly 接口按 trade_date 一次返全市场, 见 _cadence_days)
+        self.cadence = cadence
+        # heal_thin: 已存在但行数明显偏少的分区要重拉 (残页分区自愈)
+        self.heal_thin = heal_thin
 
     # ---- 取数 ------------------------------------------------------------
     def _fetch_dates(self, dates: list[str], rt: "SyncRuntime | None" = None):
@@ -265,6 +272,24 @@ class BatchSyncJob(SyncJob):
                 self._pro, self.api_name, {self.date_col: d, **self.extra_params},
                 paginate=self.paginate, sleep=self.sleep,
             )
+            # 网络类失败原地退避重试 (2026-11-14): 上游 tl.kaixin8.top 单次请求
+            # 超时/池耗尽很常见 (实测同一天首次 Read timed out、20s 后重试返
+            # 5651 行)。原实现单次失败即记为失败日, 而按日表一天就是一个分区 ——
+            # 周线/月线一天只有一次机会, 一次网络抖动就永久缺一个分区。
+            # 参数类错误不重试 (重试无意义, 只会拖长整轮)。
+            for _attempt in range(3):
+                if err is None:
+                    break
+                msg = str(err)
+                if not any(k in msg.lower() for k in
+                           ("timeout", "connection", "pool_exhausted", "rate_limited",
+                            "timed out", "稍后重试")):
+                    break
+                time.sleep(RETRY_DELAYS[min(_attempt, len(RETRY_DELAYS) - 1)])
+                df, err = _fetch_paged(
+                    self._pro, self.api_name, {self.date_col: d, **self.extra_params},
+                    paginate=self.paginate, sleep=self.sleep,
+                )
             if err is not None:
                 errs[_err_key(err)] = errs.get(_err_key(err), 0) + 1
             elif df is not None and len(df) > 0:
@@ -349,6 +374,12 @@ class BatchSyncJob(SyncJob):
         批前 261 只)。截断时把 (窗口, 停在第几只) 记进 meta.bulk_ckpt; 下轮
         同窗口从断点续。数据落盘是 key 去重 merge (keep=last), 重叠无害;
         窗口变了 (游标推进) 检查点自动作废。
+
+        并发 (2026-11-13 巡检): 单线程实测 4.5s/只 (含 sleep + 代理往返),
+        5923 只/表 ≈ 7.4h, 而一轮预算只有 ~200s/表 —— 数学上永远追不上。
+        改为按块并发 (默认 8 线程, ZER0SHARE_STOCK_WORKERS 可调), 块内保序,
+        断点按块推进 (整块提交完才算完成)。块大小 = workers*4, 截断最多重做
+        <32 只, merge 去重无害。实测收益: 4.5s -> ~0.6s/只。
         """
         all_dfs, errs, empty = [], {}, 0
         started = time.monotonic()
@@ -360,42 +391,79 @@ class BatchSyncJob(SyncJob):
                 logger.info(f"{self.table_name}: 按股续传 {start}~{end}, "
                             f"跳过前 {resume_idx} 只")
                 codes = codes[resume_idx:]
-        for i, code in enumerate(codes):
-            _cap = effective_cap()
-            if _cap > 0 and time.monotonic() - started >= _cap:
-                # 逐只表最容易失控: top10_floatholders 实测 5921 只 × 2.5s ≈ 4h,
-                # 本轮只跑到 3050 只就把整轮 sync 拉到 35h 并占死 DuckDB 锁。
-                # 已取到的行照常落盘 (不丢), 游标不推进 -> 下轮同一窗口重来。
-                logger.warning(
-                    f"{self.table_name}: 单表时长上限 {_cap:.0f}s 触发, "
-                    f"停在 {i}/{len(codes)} 只 (已取 {sum(len(x) for x in all_dfs):,} 行), "
-                    f"游标不推进, 余量留给下轮"
-                )
-                self._truncated = True
-                # 断点写回 (2026-11-13 巡检): 读侧 get_bulk_ckpt 一直在用, 但写侧
-                # set_bulk_ckpt **从未被调用** —— 检查点永远是 0, 每轮都从第 1 只
-                # 重新啃, 财报五表/weekly/monthly 实际永久卡在头部几十只
-                # (实测 weekly 20261106 分区只有 132/5923 只)。截断时把已完成的
-                # 绝对只数 (resume_idx + i) 落盘, 下轮同窗口从这里续。
-                if meta is not None:
-                    meta.set_bulk_ckpt(self.table_name, start, end, resume_idx + i)
-                break
-            params = {"ts_code": code, "start_date": start, "end_date": end, **self.extra_params}
-            df, err = _fetch_paged(self._pro, self.api_name, params,
-                                   paginate=self.paginate, sleep=self.sleep)
-            if err is not None:
-                errs[_err_key(err)] = errs.get(_err_key(err), 0) + 1
-            elif df is not None and len(df) > 0:
-                all_dfs.append(df)
-            else:
-                empty += 1
-            time.sleep(self.sleep)
-            if (i + 1) % PROGRESS_INTERVAL == 0:
-                total = sum(len(x) for x in all_dfs)
-                logger.info(
-                    f"{self.table_name}: {i + 1}/{len(codes)} 只 ({total:,} rows, "
-                    f"elapsed={time.monotonic() - started:.0f}s)"
-                )
+        total_codes = len(codes)
+        workers = max(1, int(os.environ.get("ZER0SHARE_STOCK_WORKERS", "6")))
+        chunk = max(workers, workers * 4)
+        _sleep = self.sleep
+
+        def fetch_one(code: str):
+            # per-request 节流仍保留 (并发摊薄后等效 QPS = workers/sleep);
+            # rate_limited / pool_exhausted 是本仓库最常见形态, 单次失败不应
+            # 让该股永久缺失 -> 原地退避重试 2 次。
+            params = {"ts_code": code, "start_date": start, "end_date": end,
+                      **self.extra_params}
+            df, err = None, None
+            for attempt in range(3):
+                df, err = _fetch_paged(self._pro, self.api_name, params,
+                                       paginate=self.paginate, sleep=0)
+                if err is None:
+                    break
+                msg = str(err)
+                if "rate_limited" in msg or "pool_exhausted" in msg:
+                    time.sleep((attempt + 1) * 2.0)
+                    continue
+                break        # 参数类错误重试无意义
+            if _sleep:
+                time.sleep(_sleep)
+            return df, err
+
+        from concurrent.futures import ThreadPoolExecutor
+        done_n = 0          # codes[:done_n] 已收结果 (严格有序, 断点即此处)
+        truncated = False
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            while done_n < total_codes and not truncated:
+                batch = codes[done_n:done_n + chunk]
+                for df, err in pool.map(fetch_one, batch):
+                    _cap = effective_cap()
+                    if _cap > 0 and time.monotonic() - started >= _cap:
+                        # 逐只表最容易失控: top10_floatholders 实测 5921 只 × 2.5s
+                        # ≈ 4h, 只跑到 3050 只就把整轮 sync 拉到 35h 并占死
+                        # DuckDB 锁。已取到的行照常落盘 (不丢), 游标不推进 ->
+                        # 下轮同窗口重来。检查放在**计数之前**, 断点 = 真正已收
+                        # 结果的只数, 不会把没跑的算进去。
+                        logger.warning(
+                            f"{self.table_name}: 单表时长上限 {_cap:.0f}s 触发, "
+                            f"停在 {done_n}/{total_codes} 只 "
+                            f"(已取 {sum(len(x) for x in all_dfs):,} 行), "
+                            f"游标不推进, 余量留给下轮"
+                        )
+                        self._truncated = True
+                        truncated = True
+                        # 断点写回 (2026-11-13 巡检): 读侧 get_bulk_ckpt 一直在用,
+                        # 但写侧 set_bulk_ckpt **从未被调用** —— 检查点永远是 0,
+                        # 每轮都从第 1 只重新啃, 财报五表/weekly/monthly 实际永久
+                        # 卡在头部几十只 (实测 weekly 20261106 只有 132/5923 只)。
+                        if meta is not None:
+                            meta.set_bulk_ckpt(self.table_name, start, end,
+                                               resume_idx + done_n)
+                        break
+                    if err is not None:
+                        errs[_err_key(err)] = errs.get(_err_key(err), 0) + 1
+                    elif df is not None and len(df) > 0:
+                        all_dfs.append(df)
+                    else:
+                        empty += 1
+                    done_n += 1
+                if done_n and (done_n % (PROGRESS_INTERVAL * 2) < chunk
+                               or done_n == total_codes):
+                    total_rows = sum(len(x) for x in all_dfs)
+                    logger.info(
+                        f"{self.table_name}: {done_n}/{total_codes} 只 "
+                        f"({total_rows:,} rows, "
+                        f"elapsed={time.monotonic() - started:.0f}s)"
+                    )
+        codes = codes[:done_n] if self._truncated else codes
+        self._done_codes = done_n
         summary = ""
         if errs:
             detail = ", ".join(f"{k} x{v}" for k, v in sorted(errs.items(), key=lambda kv: -kv[1]))
@@ -479,12 +547,25 @@ class BatchSyncJob(SyncJob):
                 raise ValueError(f"start_date {start} is after end_date {end}")
 
         if self.kind == "date":
-            days = self._trading_days(start, end, rt)
+            days = self._cadence_days(start, end, rt)
             if not days:
                 logger.info(f"{self.spec.name}: {start}~{end} 无交易日")
                 return
             # 只补缺口: 已存在分区跳过 (重跑幂等, 不重复请求)
             todo = [d for d in days if not store.exists(d)]
+            if self.heal_thin:
+                # 残页分区自愈 (2026-11-14): 早期版本按股逐只拉 weekly/monthly 时
+                # 每个分区只落了头部几十~几百只 (实测 20261030/20261106 各 206 行,
+                # 20261113 122 行, 真值 5650), 而 store.exists() 让它们从此永久
+                # 跳过 —— 数据冻结且零告警。已存在但行数远低于同表中位数的分区
+                # 必须重拉。
+                thin = _thin_partitions(store, days, self.spec.name)
+                if thin:
+                    logger.warning(
+                        f"{self.spec.name}: {len(thin)} 个已落盘分区截面代码数远低于同代表, "
+                        f"重拉覆盖: {thin[:5]}{'...' if len(thin) > 5 else ''}"
+                    )
+                    todo = sorted(set(todo) | set(thin))
             if not todo:
                 logger.info(f"{self.spec.name}: {start}~{end} 分区已齐全 ({len(days)} 天)")
                 return
@@ -527,7 +608,7 @@ class BatchSyncJob(SyncJob):
             if self.kind == "stock":
                 rt.meta.clear_bulk_ckpt(self.spec.name)
             frontier = advance_frontier(store, rt.meta.get_last_date(self.spec.name),
-                                        self._trading_days(start, end, rt)
+                                        self._cadence_days(start, end, rt)
                                         if self.kind == "date" else [end])
             if frontier is not None:
                 rt.meta.update_last_date(self.spec.name, frontier)
@@ -555,6 +636,26 @@ class BatchSyncJob(SyncJob):
                 pass
         return _bday_range(start, end)
 
+    def _cadence_days(self, start: str, end: str, rt: SyncRuntime) -> list[str]:
+        """本表实际有数据的日期清单: 有 cadence 就收敛成周末/月末。
+
+        收敛时把窗口向后延 45 天再算, 只保留**周期已结束**的日子: 否则当 end 落在
+        周/月中时, 收敛会把「窗口最后那个交易日」误当周期末 (实测 monthly
+        start=20261031 end=20261114 生成 20261113, 上游返 0 行)。完整周期的
+        末日在延后窗口里一定会被下一个周期末顶替, 因此「收敛结果里排在最后、
+        且 <= end 的那个」就是未完成的周期, 丢掉。
+        """
+        if not self.cadence:
+            return self._trading_days(start, end, rt)
+        wide_end = dateutil.add_days(end, 45)
+        closed = _collapse_cadence(self._trading_days(start, wide_end, rt), self.cadence)
+        out = [d for d in closed if d <= end]
+        # 最后一个 <= end 的日子: 若它仍是收敛序列的末位, 说明窗口内没有更晚的
+        # 周期末 -> 该周期尚未走完, 上游不会有数据。
+        if out and closed[-1] == out[-1]:
+            out = out[:-1]
+        return out
+
     def _run_snapshot(self, rt: SyncRuntime) -> None:
         """一次性接口 (无日期维度): 直接覆盖写单文件。"""
         store = SnapshotStore(self.store._dir / "data.parquet")
@@ -575,3 +676,81 @@ class BatchSyncJob(SyncJob):
 def _bday_range(start: str, end: str) -> list[str]:
     """交易日历不可用时的退路: pandas 工作日近似。"""
     return [d.strftime("%Y%m%d") for d in pd.bdate_range(start, end)]
+
+
+def _collapse_cadence(days: list[str], cadence: str) -> list[str]:
+    """把连续交易日收敛成周末 / 月末。
+
+    weekly / monthly 接口**支持 trade_date** (实测 20261113 一次返 5652 行 / 20s),
+    但只在「该周期最后一个交易日」有数据 —— 传周中/月中日期返 0 行 (实测
+    weekly trade_date=20261111 返 0, 20210514 返 4377)。这是 2026-10 那次探针
+    得出「weekly 不支持 trade_date」结论的直接原因: 探针用的是 20260101 (周四)。
+
+    收敛规则按交易日历 (不是自然日): 同一 ISO 周里最后一个交易日, 同一自然月里
+    最后一个交易日。历史分区名逐条核对过 (weekly 856 个分区 / monthly 201 个
+    分区全部落在收敛集内, 无一例外), 所以收敛不会造出上游拿不到数据的日子。
+    """
+    if not days:
+        return []
+    parsed = [(d, dt.date(int(d[:4]), int(d[4:6]), int(d[6:8]))) for d in days]
+    out: list[str] = []
+    if cadence == "week":
+        keyfn = lambda dd: dd.isocalendar()[:2]  # noqa: E731
+    elif cadence == "month":
+        keyfn = lambda dd: (dd.year, dd.month)  # noqa: E731
+    else:
+        raise ValueError(f"未知 cadence: {cadence!r} (只支持 week/month)")
+    prev_key = None
+    prev_day = ""
+    for d, dd in parsed:
+        key = keyfn(dd)
+        if prev_key is not None and key != prev_key:
+            out.append(prev_day)
+        prev_key, prev_day = key, d
+    if prev_day:
+        out.append(prev_day)
+    return out
+
+
+# 分区「偏薄」判定: 该分区 distinct 代码数 / 参照分区代码数 < 该比例即视为残缺。
+# 口径与 t115 残页守卫 (TRUNC_MIN_COVERAGE) 一致 —— 但那是**写入时**拦截, 拦不住
+# 已经落盘的残缺分区 (store.exists() 让它们永久跳过)。
+THIN_PARTITION_RATIO = float(os.environ.get("ZER0SHARE_THIN_RATIO", "0.90"))
+THIN_REF_FLOOR = 500       # 参照代码数太低 (早年/稀疏表) 时不判
+THIN_REF_LOOKBACK = 5
+
+
+def _thin_partitions(store: DailyPartitionStore, days: list[str], name: str) -> list[str]:
+    """在 days 范围内找出「已存在但截面代码数远少于同代表」的分区。
+
+    判据用 **distinct 代码数** 而非行数: weekly/monthly 一行一只股票, 两者等价,
+    但代码数能直接沿用 t115 的 0.90 覆盖口径 (行数口径要另定中位数阈值, 且
+    月线 20261030 实测 4074 行 / 真值 5654 行 = 0.72, 会躲过任何宽松的行数阈值)。
+
+    参照取被检日**之前**最近 5 个分区里最大的代码数 (与 t115 同款时间局部性:
+    回补早年时不能拿 2026 年横截面当参照)。
+    """
+    try:
+        all_parts = store.partitions()
+        existing = [d for d in days if d in set(all_parts)]
+        if not existing:
+            return []
+        thin: list[str] = []
+        for d in existing:
+            prior = [p for p in all_parts if p < d][-THIN_REF_LOOKBACK:]
+            ref = 0
+            for p in prior:
+                c = store.code_count(p)
+                if c and c > ref:
+                    ref = c
+            if ref < THIN_REF_FLOOR:
+                continue          # 冷启动 / 早年稀疏期: 不判
+            cur = store.code_count(d)
+            if cur is None:
+                continue
+            if cur < ref * THIN_PARTITION_RATIO:
+                thin.append(d)
+        return thin
+    except Exception as exc:  # noqa: BLE001 — 自愈失败不能阻断正常同步
+        logger.info(f"{name}: 薄分区体检跳过 ({type(exc).__name__}: {exc})")
+        return []

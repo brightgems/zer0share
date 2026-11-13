@@ -15,6 +15,8 @@
 """
 from unittest.mock import MagicMock, patch
 
+import os
+
 import pandas as pd
 import pytest
 from click.testing import CliRunner
@@ -107,9 +109,13 @@ def test_fetch_codes_stops_at_table_time_cap(tmp_path, monkeypatch):
     df, _summary = job._fetch_codes(job.codes, "20260101", "20261031")
 
     assert job._truncated is True
-    assert calls["n"] <= 5              # 立刻停, 不是跑满 100 只
+    # 并发按块提交 (2026-11-13): 已提交的块会跑完, 允许块大小的有界超出,
+    # 但绝不能跑满 100 只。
+    workers = int(os.environ.get("ZER0SHARE_STOCK_WORKERS", "6"))
+    assert calls["n"] <= workers * 4 + 1, f"应收尾而不是跑满: {calls['n']}"
     assert df is not None
-    assert len(df) == calls["n"]        # 已取到的行不丢
+    # 落盘行数 == 真正收下结果的只数 (断点口径一致, 不把没跑的算进断点)
+    assert len(df) == job._done_codes
 
 
 def test_fetch_codes_without_cap_runs_all(tmp_path, monkeypatch):
@@ -172,9 +178,11 @@ def test_fetch_codes_writes_checkpoint_on_truncation(tmp_path, monkeypatch):
 
     assert job._truncated is True
     saved = meta.get_bulk_ckpt("top10_floatholders", "20260101", "20261031")
-    assert saved == 4, f"断点应写回已完成的 4 只, 实际 {saved}"
+    # 断点 == 真正已收结果的只数 (严格有序, 不把并发在途的算进去)
+    assert saved == job._done_codes
+    assert saved < 100, f"必须截断而不是跑满, 实际 {saved}"
 
-    # 下轮同窗口从断点续: 不应再请求前 4 只
+    # 下轮同窗口从断点续: 不应再请求已完成的那些
     seen = []
 
     def fake_fetch2(pro, api_name, params, paginate=None, sleep=0):
@@ -186,5 +194,5 @@ def test_fetch_codes_writes_checkpoint_on_truncation(tmp_path, monkeypatch):
     job2 = _stock_job(tmp_path, job.codes)
     job2._fetch_codes(job2.codes, "20260101", "20261031", rt=_RT(meta))
 
-    assert seen[0] == "000004.SZ", f"应从第 5 只续传, 实际从 {seen[0]}"
-    assert len(seen) == 96
+    assert seen[0] == f"{saved:06d}.SZ", f"应从断点 {saved} 续传, 实际从 {seen[0]}"
+    assert len(seen) == 100 - saved

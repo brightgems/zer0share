@@ -35,6 +35,16 @@ from zer0share.storage import DailyPartitionStore, SnapshotStore
 BATCH_TABLES: dict[str, tuple[str, dict, str]] = {
     # ---- 按日批量 (date=*) ----
     "moneyflow":        ("date", {}, "trade_date"),
+    # weekly / monthly (2026-11-14): 接口支持 trade_date, 但只在该周期最后一个
+    # 交易日有数据 —— 传周中/月中日期返 0 行 (实测 weekly trade_date=20261111
+    # 返 0 / 20210514 返 4377)。2026-10 的探针用 20260101 (周四) 得空结论,
+    # 于是这两张表被配成 kind="stock" 逐只拉 5923 只 (实测 4.5s/只 ≈ 7.4h/表,
+    # 一轮预算 ~200s/表), 每晚只能啃 100~300 只且断点反复归零 -> 分区永久停在
+    # 头部几百行 (实测 20261030/20261106 各 206 行, 20261113 122 行, 真值 5650)。
+    # 改回按日拉 + cadence 收敛成周末/月末: weekly 一天一次请求 ~20s 返 5652 行,
+    # 全表从 7h 降到秒级。历史回补同理 (月度 12 次/年, 周度 51 次/年)。
+    "weekly":           ("date", {}, "trade_date"),
+    "monthly":          ("date", {}, "trade_date"),
     # 主端点 tl.kaixin8.top 实测 (2026-11-04): margin_detail 不带 exchange 参数
     # 只返 ETF 两融 (~2368 行/日, 无个股); 带 exchange=SZSE 返全量合并集
     # (4485 行/日, 含 000001.SZ / 600519.SH, 与 datahubco 全量集一致)。
@@ -50,11 +60,7 @@ BATCH_TABLES: dict[str, tuple[str, dict, str]] = {
     # 逆回购公告: 无交易日维度, 接口只认 start_date/end_date 窗口, 返回
     # ann_date/end_date。分区键取 ann_date (见 REPURCHASE_SPEC)
     "repurchase":       ("window", {}, "ann_date"),
-    # ---- 逐只查 (财报类 / weekly / monthly) ----
-    # monthly 实测 trade_date 参数被拒 ('ts_code,trade_date 至少输入一个'),
-    # 与 weekly 同为 ts_code+start_date/end_date 逐只查
-    "weekly":            ("stock", {}, "trade_date"),
-    "monthly":           ("stock", {}, "trade_date"),
+    # ---- 逐只查 (财报类) ----
     "income":            ("stock", {}, "end_date"),
     "balancesheet":      ("stock", {}, "end_date"),
     "cashflow":          ("stock", {}, "end_date"),
@@ -105,6 +111,14 @@ _SPECS = {
 # 该表, 明确跳过而不是每轮失败一次。
 SNAPSHOT_SKIP = {"fund_nav", "cb_basic"}
 
+# 周期表: 数据只在每周/每月最后一个交易日发布, 按日拉时要先收敛成周期末。
+CADENCE_TABLES = {"weekly": "week", "monthly": "month"}
+
+# 需要「薄分区自愈」的表: 历史上被按股逐只拉导致分区残缺的表。
+# (weekly/monthly 实测分区 206 行 vs 真值 5650; 其余按日表由 t115 残页守卫在
+#  写入时拦截, 不会固化残缺分区, 无需每轮扫元数据。)
+HEAL_THIN_TABLES = {"weekly", "monthly"}
+
 
 def _part_dir(d, spec) -> DailyPartitionStore:
     return DailyPartitionStore(d.joinpath(*spec.path_parts))
@@ -137,6 +151,8 @@ def build_batch_jobs(cfg, fetcher, codes: list[str] | None = None) -> list[Batch
                 table_name=name, spec=spec, pro=pro, store=store,
                 kind=kind, api_name=name, date_col=date_col,
                 codes=codes or [], extra_params=extra,
+                cadence=CADENCE_TABLES.get(name),
+                heal_thin=name in HEAL_THIN_TABLES,
             )
         jobs.append(job)
     logger.info(f"batch jobs 注册完成: {len(jobs)} 张表")
