@@ -139,3 +139,52 @@ def test_cap_override_takes_precedence():
     finally:
         _batch.set_cap_override(None)
     assert _batch.effective_cap() == _batch.MAX_TABLE_SECONDS
+
+
+# ------------------------------------------------- 按股断点写回 (2026-11-13)
+#
+# 缺陷: `_fetch_codes` 读侧 `get_bulk_ckpt` 一直在用, 但写侧 `set_bulk_ckpt`
+# **从未被调用** -> 检查点永远是 0, 每轮从第 1 只重啃。实测 weekly 20261106
+# 分区只有 132/5923 只, monthly 20261030 只有 4073/5923, 财报五表每轮 ~50 只,
+# 永久卡在头部 (游标不推进)。断点必须落盘才能跨轮推进。
+
+class _RT:
+    def __init__(self, meta):
+        self.meta = meta
+
+
+def test_fetch_codes_writes_checkpoint_on_truncation(tmp_path, monkeypatch):
+    from zer0share.storage import MetaStore
+
+    meta = MetaStore(tmp_path / "meta.duckdb")
+    job = _stock_job(tmp_path, [f"{i:06d}.SZ" for i in range(100)])
+
+    def fake_fetch(pro, api_name, params, paginate=None, sleep=0):
+        return pd.DataFrame({"ts_code": [params["ts_code"]]}), None
+
+    monkeypatch.setattr(_batch, "_fetch_paged", fake_fetch)
+    ticks = iter([0, 0, 0, 0, 0, 10_000, 10_000])
+    monkeypatch.setattr(_batch.time, "monotonic", lambda: next(ticks, 10_000))
+    monkeypatch.setattr(_batch, "MAX_TABLE_SECONDS", 3600.0)
+    _batch.set_cap_override(None)
+
+    job._fetch_codes(job.codes, "20260101", "20261031", rt=_RT(meta))
+
+    assert job._truncated is True
+    saved = meta.get_bulk_ckpt("top10_floatholders", "20260101", "20261031")
+    assert saved == 4, f"断点应写回已完成的 4 只, 实际 {saved}"
+
+    # 下轮同窗口从断点续: 不应再请求前 4 只
+    seen = []
+
+    def fake_fetch2(pro, api_name, params, paginate=None, sleep=0):
+        seen.append(params["ts_code"])
+        return pd.DataFrame({"ts_code": [params["ts_code"]]}), None
+
+    monkeypatch.setattr(_batch, "_fetch_paged", fake_fetch2)
+    monkeypatch.setattr(_batch, "MAX_TABLE_SECONDS", 0.0)
+    job2 = _stock_job(tmp_path, job.codes)
+    job2._fetch_codes(job2.codes, "20260101", "20261031", rt=_RT(meta))
+
+    assert seen[0] == "000004.SZ", f"应从第 5 只续传, 实际从 {seen[0]}"
+    assert len(seen) == 96

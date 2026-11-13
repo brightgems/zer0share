@@ -109,3 +109,29 @@ def test_date_col_consistent_with_pandas_frame() -> None:
     df = pd.DataFrame({"date": ["20260401"], "on": [1.532]})
     assert "date" in df.columns
     assert "trade_date" not in df.columns
+
+
+# ---------------------------------------------- 快照误配 (2026-11-13 巡检)
+#
+# 缺陷: fund_share / repo_daily 配 kind="snapshot" (不带参数调用), 而上游只接受
+# trade_date 或 ts_code -> 自 2026-11-02 起每天 [invalid_params], 零产出。
+# 磁盘布局本来就是 date=YYYYMMDD 分区 + trade_date 列, 与 kind=date 完全一致。
+
+@pytest.mark.parametrize("table", ["fund_share", "repo_daily"])
+def test_fund_share_and_repo_daily_are_daily_partitioned(table: str) -> None:
+    kind, _extra, date_col = BATCH_TABLES[table]
+    assert kind == "date", (
+        f"{table} 必须按交易日拉 (上游只认 trade_date), 配 {kind} 会每天 invalid_params"
+    )
+    assert date_col == "trade_date"
+    assert _SPECS[table].path_parts[0] in ("fund", "macro")
+
+
+def test_cb_basic_is_skipped() -> None:
+    """cb_basic 上游无参数调用必报 invalid_params; 历史分区按 list_date 一券一分区。
+    明确跳过, 不再每轮伪造一次失败。"""
+    from zer0share.sync._batch_jobs import SNAPSHOT_SKIP
+
+    assert "cb_basic" in SNAPSHOT_SKIP
+    assert "fund_share" not in SNAPSHOT_SKIP
+    assert "repo_daily" not in SNAPSHOT_SKIP

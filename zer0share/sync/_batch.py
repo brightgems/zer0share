@@ -372,6 +372,13 @@ class BatchSyncJob(SyncJob):
                     f"游标不推进, 余量留给下轮"
                 )
                 self._truncated = True
+                # 断点写回 (2026-11-13 巡检): 读侧 get_bulk_ckpt 一直在用, 但写侧
+                # set_bulk_ckpt **从未被调用** —— 检查点永远是 0, 每轮都从第 1 只
+                # 重新啃, 财报五表/weekly/monthly 实际永久卡在头部几十只
+                # (实测 weekly 20261106 分区只有 132/5923 只)。截断时把已完成的
+                # 绝对只数 (resume_idx + i) 落盘, 下轮同窗口从这里续。
+                if meta is not None:
+                    meta.set_bulk_ckpt(self.table_name, start, end, resume_idx + i)
                 break
             params = {"ts_code": code, "start_date": start, "end_date": end, **self.extra_params}
             df, err = _fetch_paged(self._pro, self.api_name, params,

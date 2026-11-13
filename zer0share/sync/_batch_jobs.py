@@ -69,10 +69,18 @@ BATCH_TABLES: dict[str, tuple[str, dict, str]] = {
     "forecast":          ("quarter", {}, "end_date"),
     "fund_portfolio":    ("quarter", {}, "end_date"),
     # ---- 一次性快照 ----
+    # cb_basic 实测 (2026-11-13): 无参数直接 invalid_params, 只接受 trade_date 或
+    # ts_code; 而历史分区是按 list_date 一券一分区 (backfill 的 codelist 模式建的),
+    # 与"按 trade_date 取全量快照"语义冲突。该表只是债券元数据 (因子研究不用),
+    # 走 SNAPSHOT_SKIP 明确跳过并保留原文件, 不再每轮伪造一次同步失败。
     "cb_basic":          ("snapshot", {}, "trade_date"),
     "fund_nav":          ("snapshot", {}, "nav_date"),
-    "fund_share":        ("snapshot", {}, "trade_date"),
-    "repo_daily":        ("snapshot", {}, "trade_date"),
+    # fund_share / repo_daily 原配 snapshot (无参数) -> 上游实测必报
+    # [invalid_params] (只接受 trade_date / ts_code), 自 2026-11-02 起零产出。
+    # 磁盘布局本就是 date=YYYYMMDD 分区 + trade_date 列, 与 kind=date 完全一致,
+    # 改回按交易日拉全市场 (实测 fund_share 1720 行/日, repo_daily 44 行/日)。
+    "fund_share":        ("date", {}, "trade_date"),
+    "repo_daily":        ("date", {}, "trade_date"),
 }
 
 _SPECS = {
@@ -92,7 +100,10 @@ _SPECS = {
 
 # snapshot 表 fund_nav 历史上只抓了单只 ETF (510300) 的历史, 全市场拉取
 # 需要另一套 symbol 枚举, 本次不自动全量; 保留接口但默认跳过。
-SNAPSHOT_SKIP = {"fund_nav"}
+# cb_basic (2026-11-13): 上游无参数调用直接 invalid_params (只认 trade_date /
+# ts_code), 而历史分区按 list_date 一券一分区; 语义不一致 + 本仓因子研究不用
+# 该表, 明确跳过而不是每轮失败一次。
+SNAPSHOT_SKIP = {"fund_nav", "cb_basic"}
 
 
 def _part_dir(d, spec) -> DailyPartitionStore:

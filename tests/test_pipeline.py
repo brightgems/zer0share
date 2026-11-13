@@ -235,10 +235,13 @@ def test_pipeline_registry_contains_all_tables(pipeline):
         "income", "balancesheet", "cashflow", "fina_indicator", "dividend",
         "forecast", "stk_holdernumber", "top10_holders", "top10_floatholders",
         "stk_managers", "stk_rewards", "fund_portfolio",
-        "shibor", "repurchase", "cb_basic", "fund_share", "repo_daily",
+        "shibor", "repurchase", "fund_share", "repo_daily",
+        # cb_basic 2026-11-13 起走 SNAPSHOT_SKIP (上游无参数调用必报
+        # invalid_params, 且历史分区按 list_date 一券一分区, 与快照语义冲突),
+        # 不再注册进 registry —— 见 test_cb_basic_is_skipped。
     }
     assert set(pipeline.registry.keys()) == expected
-    assert len(pipeline.registry) == 63
+    assert len(pipeline.registry) == 62
 
 
 def test_opt_daily_spec_uses_option_market_first_date(pipeline):
