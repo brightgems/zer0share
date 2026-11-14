@@ -36,6 +36,16 @@ def build_jobs(cfg, fetcher) -> list[SyncJob]:
             spec=ETF_SHARE_SIZE_SPEC,
             fetch=fetcher.fetch_etf_share_size,
             store=DailyPartitionStore(etf_dir / "etf_share_size"),
+            # 稀疏表 (2010 年只有 19~21 只 ETF, 且个别交易日上游确实是 0 行):
+            # write_empty=False 时, 一个真·无数据的交易日会让游标永久卡死 ——
+            # advance_frontier 遇到第一个缺分区就 break, 而自动模式窗口又以游标
+            # 为起点 (cursor+250 天), 于是每轮只重扫 2010 那 250 天、全部 skip,
+            # 日志只留一行 INFO `success=0 empty=1 skipped=249`, 零报错。
+            # 实测 2026-11-14: 游标卡在 20101029, 20101101 上游恒返 0 行 (3/3),
+            # 磁盘 max=20261102 之后一格没进 —— 停更 8 个交易日。
+            # write_empty=True 走空响应探针: 连 EMPTY_CONFIRM_ROUNDS 轮都空才写
+            # 空分区放行游标 (与 stock_st/suspend_d/share_float/block_trade 同款)。
+            write_empty=True,
         ),
         DailySyncJob(
             table_name=ETF_SH_CONS_SPEC.name,
