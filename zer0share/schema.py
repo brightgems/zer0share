@@ -67,8 +67,14 @@ BLOCK_TRADE_COLS = [
 ]
 
 # 融资融券 (margin) — 按交易日查
+# name 已移除 (2026-11-14 实测): 上游不带 fields 的裸调用返回 9 列, **没有 name**;
+# 而投影里带 name 时 100% 报 [upstream_pool_exhausted] (4/4 复现, 同日同一参数去掉
+# name 立刻返回正常行数) —— 一个不存在的列被投影, 上游用"池耗尽"兜底报错,
+# 与真拥塞同码, 于是 margin 每晚 4 连败 30/120/300s 退避后整表失败,
+# 自 2026-11-03 起零落盘 (data/stock/margin 目录从未生成)。与 block_trade 同款:
+# 声明了接口不返回的列。
 MARGIN_COLS = [
-    "trade_date", "exchange_id", "name",
+    "trade_date", "exchange_id",
     "rzye", "rzmre", "rzche", "rqye", "rqmcl", "rqyl", "rzrqye",
 ]
 

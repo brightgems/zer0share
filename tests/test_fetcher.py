@@ -1701,3 +1701,61 @@ def test_fetch_stk_holdertrade_returns_empty_when_none(mock_pro):
 
     assert df.empty
     assert list(df.columns) == STK_HOLDERTRADE_COLS
+
+
+# ---- margin: 投影里带接口不返回的列 -> 上游报"池耗尽" (t186, 2026-11-14) ----
+# 实测: 裸调用 pro.margin(trade_date=...) 返回 9 列, **没有 name**;
+# 而 fields 里带 name 时 100% 报 [upstream_pool_exhausted] (4/4 复现), 去掉 name
+# 立刻返回正常行数。上游把一个不存在的列当"资源不可用"兜底, 与真拥塞同码,
+# 于是 margin 自 2026-11-03 起每晚 4 连败 30/120/300s 退避后整表失败, 零落盘。
+
+
+def _margin_row(*, trade_date="20261110", exchange_id="SSE"):
+    return {
+        "trade_date": trade_date, "exchange_id": exchange_id,
+        "rzye": 1.0e12, "rzmre": 5.0e10, "rzche": 4.8e10,
+        "rqye": 6.0e9, "rqmcl": 1.0e8, "rqyl": 2.0e8, "rzrqye": 1.006e12,
+    }
+
+
+def test_margin_cols_never_include_name():
+    """回归守卫: 上游 margin 接口不返回 name, 声明进去会让整表永久失败。
+
+    这条断言看着琐碎, 但正是它缺失导致 margin 静默断供 11 天 (只报
+    'upstream_pool_exhausted', 看起来像网络拥塞)。
+    """
+    from zer0share.schema import MARGIN_COLS
+
+    assert "name" not in MARGIN_COLS
+
+
+def test_fetch_margin_projects_only_returned_columns(mock_pro):
+    mock_pro.margin.return_value = pd.DataFrame(
+        [_margin_row(exchange_id="SSE"), _margin_row(exchange_id="SZSE")]
+    )
+    fetcher = TushareFetcher("fake_token")
+
+    df = fetcher.fetch_margin("20261110")
+
+    from zer0share.schema import MARGIN_COLS
+
+    assert list(df.columns) == MARGIN_COLS
+    assert len(df) == 2
+    projected = mock_pro.margin.call_args.kwargs["fields"].split(",")
+    assert "name" not in projected
+    assert set(projected) == set(MARGIN_COLS)
+
+
+def test_fetch_margin_marks_missing_columns_na(mock_pro):
+    """上游若少给列 (历史早期可能缺 rqmcl/rqyl), 补 NA 而不是 KeyError。"""
+    mock_pro.margin.return_value = pd.DataFrame(
+        [{"trade_date": "20100331", "exchange_id": "SSE", "rzye": 1.0}]
+    )
+    fetcher = TushareFetcher("fake_token")
+
+    df = fetcher.fetch_margin("20100331")
+
+    from zer0share.schema import MARGIN_COLS
+
+    assert list(df.columns) == MARGIN_COLS
+    assert df["rqmcl"].isna().all()
