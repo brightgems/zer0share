@@ -49,6 +49,12 @@ BATCH_FLUSH_DAYS = 50
 BATCH_FLUSH_ROWS = 500_000
 HEARTBEAT_SECONDS = 300.0  # 长跑心跳间隔, 避免 50 天窗口内静默像卡死
 
+# 窗口接口 (kind="window") 单次请求的日期间隔上限。
+# 实测 (2026-11-15): shibor start~end 365 天正常返回, 730 天被上游拒
+# `[date_range_too_large] 历史区间超过单次安全范围, 请按日期分段`。
+# 取 365 留一倍安全余量; 真回补全历史时按此分段连打。
+WINDOW_CHUNK_DAYS = int(os.environ.get("ZER0SHARE_WINDOW_CHUNK_DAYS", "365"))
+
 # 单表单轮时长上限 (秒, env 可覆盖; 0 = 不限)。
 # 动机 (2026-11-06 实测): `run_sync` 的 budget_seconds 只在**表与表之间**判断,
 # 一张表内部跑多久都不管。top10_floatholders (kind=stock, 5921 只 × ~2.5s/只)
@@ -498,6 +504,19 @@ class BatchSyncJob(SyncJob):
     # ---- window: 一次请求拿整段时间窗 (无交易日维度的公告类接口) -------
     def _run_window(self, rt: SyncRuntime, start_date: str | None,
                     end_date: str | None) -> None:
+        """窗口取数 (repurchase / shibor 这类只认 start_date~end_date 的接口)。
+
+        两处硬约束 (2026-11-15 实测):
+          1. 单请求区间有上限 —— 上游返 `[date_range_too_large] 历史区间超过单次
+             安全范围`。实测 shibor 365 天 OK / 730 天被拒, 故按 WINDOW_CHUNK_DAYS
+             分段请求。原实现一次请求整段, 只要"上次游标"因为别的原因停在很久
+             以前, 就永久报错 (shibor 就因此静默停在 20261102)。
+          2. 必须推进游标。原实现 `_flush([df], [], rt)` 传空 days, 游标永不前进:
+             repurchase 游标因此钉在 20261028 而磁盘已到 20261113, 每晚重拉整段;
+             shibor 停在 20261102 后每晚重下 9 天, 一直是 invalid_params。
+        窗口接口"成功应答"即代表该区间已被上游权威回答, 故成功(含返回空)即把
+        游标推到 end; 异常则不动, 下轮重试。
+        """
         started = time.monotonic()
         last = rt.meta.get_last_date(self.spec.name)
         start = start_date or (dateutil.add_days(last, 1) if last is not None else self.spec.first_date)
@@ -505,19 +524,47 @@ class BatchSyncJob(SyncJob):
         if start > end:
             logger.info(f"{self.table_name}: 已是最新 (last={last})")
             return
-        params = {"start_date": start, "end_date": end, **self.extra_params}
-        logger.info(f"{self.table_name}: 窗口取数 {start}~{end}")
-        try:
-            df = getattr(self._pro, self.api_name)(**params)
-        except Exception as exc:  # noqa: BLE001
-            logger.error(f"{self.table_name}: 接口报错 {type(exc).__name__}: {exc}")
-            return
-        if df is None or len(df) == 0:
+        dfs = []
+        win_start = start
+        n_windows = 0
+        while win_start <= end:
+            win_end = min(dateutil.add_days(win_start, WINDOW_CHUNK_DAYS - 1), end)
+            n_windows += 1
+            params = {"start_date": win_start, "end_date": win_end, **self.extra_params}
+            logger.info(f"{self.table_name}: 窗口取数 {win_start}~{win_end}")
+            try:
+                df = getattr(self._pro, self.api_name)(**params)
+            except Exception as exc:  # noqa: BLE001
+                # 整段失败: 已取到的分段先落盘, 游标停在最后一个成功分段末尾
+                logger.error(f"{self.table_name}: {win_start}~{win_end} 接口报错 "
+                             f"{type(exc).__name__}: {exc}")
+                if dfs:
+                    self._flush(dfs, [], rt)
+                    rt.meta.update_last_date(
+                        self.spec.name,
+                        dateutil.add_days(win_start, -1))
+                return
+            if df is not None and len(df) > 0:
+                dfs.append(df)
+            win_start = dateutil.add_days(win_end, 1)
+        if dfs:
+            self._flush(dfs, [], rt)
+        else:
             logger.info(f"{self.table_name}: {start}~{end} 无数据")
-            return
-        self._flush([df], [], rt)
+        # 上游已权威回答整个区间 -> 游标推进到"磁盘真值"为止 (窗口接口没有逐日缺口
+        # 概念, 但 end 常含上游未出数的日子: 直接推到 end 会让 reconcile_cursor 每轮
+        # 都报一次'游标越过磁盘 max'然后回退, 白噪声)。取 min(end, 磁盘 max)。
+        disk_max = max(
+            (p.name.split("=", 1)[1] for p in self.store._dir.glob("date=*")),
+            default=None,
+        )
+        new_cursor = min(end, disk_max) if disk_max else last
+        if new_cursor and (last is None or new_cursor > last):
+            rt.meta.update_last_date(self.spec.name, new_cursor)
         logger.info(
-            f"{self.table_name}: done {len(df):,} 行, {time.monotonic() - started:.0f}s"
+            f"{self.table_name}: done {sum(len(x) for x in dfs):,} 行 "
+            f"({n_windows} 段), 游标 {last} -> {new_cursor}, "
+            f"{time.monotonic() - started:.0f}s"
         )
 
     # ---- run -------------------------------------------------------------
@@ -545,6 +592,10 @@ class BatchSyncJob(SyncJob):
             start, end = start_date, end_date or rt.calendar.today()
             if start > end:
                 raise ValueError(f"start_date {start} is after end_date {end}")
+
+        # 零进度判据的锚点 (2026-11-15): 取数前后游标若原地未动 + 整轮无产出,
+        # 说明这一轮一个字都没推进 (shibor 就这样静默停更 9 个交易日)。
+        cursor_before_early = rt.meta.get_last_date(self.spec.name)
 
         if self.kind == "date":
             days = self._cadence_days(start, end, rt)
@@ -590,7 +641,29 @@ class BatchSyncJob(SyncJob):
             msg = f"{self.spec.name} 无新数据: {err}"
             logger.warning(msg)
             rt.notifier.send(msg)
+            # 零进度告警 (2026-11-15): 这条早退分支是 BatchSyncJob 唯一的"整轮零
+            # 产出"出口, 却一直只打一行 WARNING 就返回。缺陷实证: shibor 从
+            # 20261102 起每晚走这里 (只 `shibor 无新数据: 9/9 天接口报错:
+            # invalid_params x7`), 游标不动、连续 9 个交易日零落盘, 没有任何
+            # ERROR, 无人发现。DailySyncJob 侧 t189 已加同款判据, 这里补齐对等
+            # 覆盖: 游标原地不动 + 仍报错 = 连续零进度, 记 streak 并升 ERROR。
+            if cursor_before_early is not None and \
+                    rt.meta.get_last_date(self.spec.name) == cursor_before_early:
+                streak = rt.meta.bump_zero_progress(self.spec.name)
+                logger.error(
+                    f"{self.spec.name}: 本轮零进度 (游标停在 {cursor_before_early}, "
+                    f"取数整轮无产出) — 第 {streak} 轮连续零进度。上游对该区间恒定"
+                    f"失败/返回空, 或取数参数配错 (参数名/kind 与接口不符)。"
+                )
+                rt.notifier.send(
+                    f"⚠️ {self.spec.name} 连续 {streak} 轮零进度\n"
+                    f"游标停在 {cursor_before_early}, 区间 {start}~{end}\n"
+                    f"近因: {err}"
+                )
+            else:
+                rt.meta.clear_zero_progress(self.spec.name)
             return
+        rt.meta.clear_zero_progress(self.spec.name)
 
         if not isinstance(df, pd.DataFrame):
             # _fetch_dates 返回的是最后一批未落盘的 DataFrame 列表

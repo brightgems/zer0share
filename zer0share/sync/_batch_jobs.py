@@ -55,8 +55,14 @@ BATCH_TABLES: dict[str, tuple[str, dict, str]] = {
     "top_inst":         ("date", {}, "trade_date"),
     "index_dailybasic": ("date", {}, "trade_date"),
     "cb_daily":         ("date", {}, "trade_date"),
-    # shibor 的日期列叫 date (不是 trade_date) — 实测列名 ['date','on','1w',...]
-    "shibor":           ("date", {}, "date"),
+    # shibor (2026-11-15 订正): 参数名不是 `date` 也不是 trade_date 有效用法 ——
+    # 实测 pro.shibor(date='20261113') 恒 `[invalid_params]`; trade_date=... 虽不报错
+    # 但**忽略该值**, 只返最近 2000 行 (实测传 20150105 仍返 20181008~20261113),
+    # 按日循环等于每晚白打 N 次请求且筛不出目标日。该接口只认
+    # start_date/end_date 窗口 -> 改 kind="window"。此前配成 date 的后果: shibor
+    # 静默停在 20261102 (日志每晚 `invalid_params x7~x9`, 无 ERROR 无告警)。
+    # 返回列仍叫 date (spec.date_column 保持 "date", merge 用)。
+    "shibor":           ("window", {}, "date"),
     # 逆回购公告: 无交易日维度, 接口只认 start_date/end_date 窗口, 返回
     # ann_date/end_date。分区键取 ann_date (见 REPURCHASE_SPEC)
     "repurchase":       ("window", {}, "ann_date"),

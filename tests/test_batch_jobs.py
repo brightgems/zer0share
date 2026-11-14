@@ -54,9 +54,15 @@ def test_date_column_matches_real_api(table: str, expected: str) -> None:
 
 
 def test_shibor_is_not_trade_date_partitioned() -> None:
-    """shibor 曾错配 trade_date 导致 50 天数据静默丢弃, 钉住修复。"""
+    """shibor 曾错配 trade_date 导致 50 天数据静默丢弃, 钉住修复。
+
+    2026-11-15 再订正: 该接口只认 start_date/end_date 窗口 —— `date=` 恒
+    invalid_params, `trade_date=` 被忽略 (恒返最近 2000 行)。配成 kind="date"
+    的结果是每晚白打请求、shibor 静默停在 20261102。故 kind 必须是 "window",
+    而分区列仍是返回列名 date。
+    """
     kind, _extra, date_col = BATCH_TABLES["shibor"]
-    assert kind == "date"
+    assert kind == "window", "shibor 只支持 start_date/end_date 窗口, 不能按日循环"
     assert date_col == "date"
     assert _SPECS["shibor"].date_column == "date"
     assert _SPECS["shibor"].order_by == "date"
