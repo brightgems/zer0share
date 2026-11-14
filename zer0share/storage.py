@@ -256,6 +256,16 @@ class MetaStore:
                 updated_at  TIMESTAMP
             )
         """)
+        # 连续零进度轮次 (2026-11-14 t189): 整轮 success=0 且游标没动、但仍有未落盘日,
+        # 就是"一个字都没推进"。etf_share_size 靠这个形态静默停更一个月 (每晚只有一行
+        # INFO)。按 (表) 记连续轮次, 跨轮持久 —— 单轮偶发不算病, 连续才算。
+        self._conn.execute("""
+            CREATE TABLE IF NOT EXISTS zero_progress (
+                table_name  VARCHAR PRIMARY KEY,
+                streak      INTEGER,
+                updated_at  TIMESTAMP
+            )
+        """)
 
     def get_bulk_ckpt(self, table_name: str, win_start: str, win_end: str) -> int:
         # 只按 win_start 匹配: kind=stock 的窗口 end=today() 每天在滚, 若把
@@ -327,6 +337,34 @@ class MetaStore:
             "DELETE FROM empty_probe WHERE table_name = ? AND trade_date = ?",
             [table_name, _parse(trade_date)]
         )
+
+    # ---- 连续零进度轮次 (t189) -------------------------------------------
+    def bump_zero_progress(self, table_name: str) -> int:
+        """该表连续「整轮零进度」轮次 +1, 返回累计值。"""
+        self._conn.execute("""
+            INSERT INTO zero_progress (table_name, streak, updated_at)
+            VALUES (?, 1, ?)
+            ON CONFLICT (table_name) DO UPDATE SET
+                streak = zero_progress.streak + 1,
+                updated_at = excluded.updated_at
+        """, [table_name, datetime.now(timezone.utc)])
+        row = self._conn.execute(
+            "SELECT streak FROM zero_progress WHERE table_name = ?", [table_name]
+        ).fetchone()
+        return int(row[0]) if row else 1
+
+    def clear_zero_progress(self, table_name: str) -> None:
+        """本轮有进展 (或本来就是收敛态) -> 清零, 避免历史 streak 污染下次。"""
+        self._conn.execute(
+            "DELETE FROM zero_progress WHERE table_name = ?", [table_name]
+        )
+
+    def query_zero_progress(self, table_name: str) -> int:
+        """当前连续零进度轮次 (无记录 -> 0)。"""
+        row = self._conn.execute(
+            "SELECT streak FROM zero_progress WHERE table_name = ?", [table_name]
+        ).fetchone()
+        return int(row[0]) if row else 0
 
     def __enter__(self) -> "MetaStore":
         return self

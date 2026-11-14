@@ -318,6 +318,7 @@ class DailySyncJob(SyncJob):
         consec_fail = 0
         aborted = False
         current_meta = rt.meta.get_last_date(self.spec.name)
+        cursor_before = current_meta
         started_at = time.monotonic()
 
         for i, trade_date in enumerate(trading_days):
@@ -468,6 +469,28 @@ class DailySyncJob(SyncJob):
             f"写入 {success} 天 / {total_rows} 条记录｜空 {empty}｜已存在 {skipped_existing}｜耗时 {_format_duration(elapsed)}"
             f"{tail}"
         )
+
+        # 零进度告警 (2026-11-14 t189): 一整轮 success=0 且游标原地不动、却仍有未落盘日,
+        # 说明这一轮**一个字都没推进**。etf_share_size 就是这样静默停更一个月:
+        # 每晚只有一行 INFO `success=0 empty=1 skipped=249`, 没有任何 ERROR, 没人发现。
+        # 判据刻意不用 success==0 单独成立 —— 收敛后的正常轮次也是 success=0
+        # (全 skipped、uncovered 为空), 那种情况不能报。
+        if (success == 0 and not aborted and uncovered
+                and frontier == cursor_before):
+            streak = rt.meta.bump_zero_progress(self.spec.name)
+            logger.error(
+                f"{self.spec.name}: 本轮零进度 (success=0 且游标停在 {frontier}, "
+                f"未落盘 {len(uncovered)} 天) — 第 {streak} 轮连续零进度。"
+                f"首日 {uncovered[0]}, 上游可能对该日恒定失败/返回空, "
+                f"或 write_empty 配置与表的数据稀疏性不匹配。"
+            )
+            rt.notifier.send(
+                f"⚠️ {self.spec.name} 连续 {streak} 轮零进度\n"
+                f"游标停在 {frontier}, 未落盘 {len(uncovered)} 天 "
+                f"({uncovered[0]} ~ {uncovered[-1]})"
+            )
+        else:
+            rt.meta.clear_zero_progress(self.spec.name)
 
 
 class CalendarDateSyncJob(SyncJob):
