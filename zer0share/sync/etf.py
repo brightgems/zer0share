@@ -47,12 +47,20 @@ def build_jobs(cfg, fetcher) -> list[SyncJob]:
             # 空分区放行游标 (与 stock_st/suspend_d/share_float/block_trade 同款)。
             write_empty=True,
         ),
-        DailySyncJob(
-            table_name=ETF_SH_CONS_SPEC.name,
-            spec=ETF_SH_CONS_SPEC,
-            fetch=fetcher.fetch_etf_sh_cons,
-            store=DailyPartitionStore(etf_dir / "etf_sh_cons"),
-        ),
+        # t188 (2026-11-15 乔治「同意」采纳林克建议，落地为方案 b — 摘除同步目标；
+        # 原报告建议 c 只降级日志，此处比 c 更彻底，理由见下):
+        # 上游 offset 分页已死 — offset>0 与
+        # limit>3000 全部 pool_exhausted (实测 6/6 vs 0/3), 而该表日均 ~99.5k 行
+        # = 33 页全靠 offset 推进 → 页1 满 3000 即整日 raise, 每晚一条 ERROR,
+        # 且本仓因子研究零消费方 (grep scripts/ loop_v2/ 仅 t102 回补脚本自身)。
+        # 从同步目标摘除, 磁盘 252 分区快照保留不删。
+        # 恢复方法: 取消注释下面的 job (上游分页能力修复后)。
+        # DailySyncJob(
+        #     table_name=ETF_SH_CONS_SPEC.name,
+        #     spec=ETF_SH_CONS_SPEC,
+        #     fetch=fetcher.fetch_etf_sh_cons,
+        #     store=DailyPartitionStore(etf_dir / "etf_sh_cons"),
+        # ),
         SnapshotSyncJob(
             table_name=ETF_BASIC_SPEC.name,
             spec=ETF_BASIC_SPEC,
