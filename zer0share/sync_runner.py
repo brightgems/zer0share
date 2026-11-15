@@ -15,6 +15,10 @@ from loguru import logger
 
 from zer0share import sync_plan as SP
 
+# 表级重试阶梯 (秒)。上游 tl.kaixin8.top 的池拥塞以分钟计, 短退避等于没退
+# (2026-11 实测 margin/basic 每晚同一请求 4 连败, 30s 后直取即正常)。
+TABLE_RETRY_DELAYS = (60, 180)
+
 
 class UnknownTable(ValueError):
     """表名在引擎 registry 中不存在。
@@ -54,7 +58,8 @@ def run_job_tables(cfg, tables: list[str], *, start_date: str | None = None,
                    dry_run: bool = False,
                    strict: bool = False,
                    registry: dict | None = None,
-                   pipeline_factory=None) -> tuple[list[str], list[str]]:
+                   pipeline_factory=None,
+                   start_from_spec: bool = False) -> tuple[list[str], list[str]]:
     """跑 job 引擎 (zer0share.sync) 负责的表。返回 (成功, 失败)。
 
     pipeline_factory: 可选的 pipeline 工厂 (默认自建)。CLI 传入 zer0share.cli
@@ -105,7 +110,8 @@ def run_job_tables(cfg, tables: list[str], *, start_date: str | None = None,
         with pipeline_factory() as pipeline:
             return _run_job_tables_with(pipeline, tables,
                                          start_date=start_date, end_date=end_date,
-                                         strict=strict)
+                                         strict=strict,
+                                         start_from_spec=start_from_spec)
 
     from zer0share.pipeline import Pipeline
     from zer0share.sources import DataSources, RiceQuantFetcher, TushareFetcher
@@ -126,7 +132,8 @@ def run_job_tables(cfg, tables: list[str], *, start_date: str | None = None,
     notifier: NotifierProtocol = build_notifier(cfg.notifier)
     with Pipeline(cfg, sources, notifier) as pipeline:
         return _run_job_tables_with(pipeline, tables,
-                                     start_date=start_date, end_date=end_date)
+                                     start_date=start_date, end_date=end_date,
+                                     start_from_spec=start_from_spec)
 
 
 def _missing_table_hint(missing: list[str], registry) -> str:
@@ -204,12 +211,20 @@ def _check_date_range_support(registry, tables: list[str],
 def _run_job_tables_with(pipeline, tables: list[str], *,
                          start_date: str | None = None,
                          end_date: str | None = None,
-                         strict: bool = False) -> tuple[list[str], list[str]]:
+                         strict: bool = False,
+                         start_from_spec: bool = False) -> tuple[list[str], list[str]]:
     """在给定 pipeline 上逐表执行 job 引擎的任务。
 
     不支持日期区间的表 (快照表 / 多交易所表) 在给出区间时报错 —— 早期版本
     直接传进 pipeline, 结果由 job 内部抛 ValueError, CLI 层拿到的 exit code
     与提示信息都不明确。这里提前拦下, 由 CLI 转成 UsageError。
+
+    start_from_spec: 逐表把 start_date 设为该表 spec.first_date —— 用于
+    `--include-missing` 真正意义上的"全历史回补"。缺了它, include_missing 只
+    绕过 _missing_history_tables 闸门, 而 job 内部 start_date=None 仍走增量
+    (游标+1 → today, 且受 MAX_AUTO_DAYS_PER_RUN 截断), 于是**只补尾部、
+    永远不碰中间空洞** (2026-11-15 实测 margin: 一轮只落 20261102~20261113
+    这 10 天, 游标直推到 20261113, 2011~2025 的空洞此后永不再被扫到)。
     """
     done: list[str] = []
     failed: list[str] = []
@@ -228,13 +243,50 @@ def _run_job_tables_with(pipeline, tables: list[str], *,
         if not tables:
             return [], []
     for t in tables:
-        try:
-            pipeline.run(t, start_date=start_date, end_date=end_date)
-            done.append(t)
-        except Exception as exc:  # noqa: BLE001 — 单表失败不应中断整批
-            logger.info(f"❌ {t}: {str(exc)[:160]}")
-            failed.append(t)
+        t_start = start_date
+        if t_start is None and start_from_spec:
+            t_start = _spec_first_date(registry[t])
+        if t_start is not None:
+            logger.info(f"↺ {t}: 全历史回补起点 {t_start} (已落盘分区自动跳过)")
+        attempt = 0
+        while True:
+            try:
+                pipeline.run(t, start_date=t_start, end_date=end_date)
+                done.append(t)
+                break
+            except Exception as exc:  # noqa: BLE001 — 单表失败不应中断整批
+                if _is_transient(exc) and attempt < len(TABLE_RETRY_DELAYS):
+                    delay = TABLE_RETRY_DELAYS[attempt]
+                    attempt += 1
+                    logger.warning(
+                        f"↻ {t}: 瞬时失败 {str(exc)[:110]} — {delay}s 后重试整表 "
+                        f"({attempt}/{len(TABLE_RETRY_DELAYS)})"
+                    )
+                    time.sleep(delay)
+                    continue
+                logger.info(f"❌ {t}: {str(exc)[:160]}")
+                failed.append(t)
+                break
     return done, failed
+
+
+def _is_transient(exc: BaseException) -> bool:
+    """上游拥塞/网络抖动类错误 (可整表重试); 参数类错误重试无意义。
+
+    动机 (2026-11-15): 快照型表 (basic / fut_basic / opt_basic / industry /
+    ci_member) 的 job 内部**没有任何重试**, 一次 Read timed out 就整表记失败 ——
+    实测 basic 每晚都在 16:00 全表挂一次, 游标因此连续停更数日。批量型表早已
+    有退避重试 (见 _batch._fetch_dates), 这里给 job 层补齐对等语义: 表级重试。
+    """
+    msg = str(exc).lower()
+    return any(k in msg for k in ("upstream_pool_exhausted", "rate_limited",
+                                  "read timed out", "connection", "timed out"))
+
+
+def _spec_first_date(job) -> str | None:
+    """取 job 的 spec.first_date (补丁表无 spec, 返回 None)。"""
+    spec = getattr(job, "spec", None)
+    return getattr(spec, "first_date", None) if spec is not None else None
 
 
 def _missing_history_tables(cfg, tables: list[str]) -> list[str]:
@@ -376,9 +428,13 @@ def run_sync(cfg, tables: list[str], *, start_date: str | None = None,
 
     if job_tables:
         logger.info(f"→ job 引擎: {', '.join(job_tables)}")
+        # include_missing 的语义是"把历史空洞补掉", 而 job 内部 start_date=None
+        # 只做增量 (§_run_job_tables_with 注释里的实测)。所以这里显式给每张表
+        # 的 spec.first_date 作为起点, 否则中间空洞永远补不到。
+        _from_spec = bool(include_missing and start_date is None and not dry_run)
         j_done, j_failed = run_job_tables(cfg, job_tables, start_date=start_date,
                                           end_date=end_date, dry_run=dry_run,
-                                          strict=strict,
+                                          strict=strict, start_from_spec=_from_spec,
                                           registry=_dry_registry() if dry_run else None,
                                           pipeline_factory=pipeline_factory)
         report.done.extend(j_done)
