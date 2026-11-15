@@ -222,7 +222,8 @@ def test_pipeline_registry_contains_all_tables(pipeline):
         "basic", "daily_kline", "adj_factor", "daily_basic", "stock_st",
         "suspend_d", "stk_limit",
         "stk_holdertrade", "index_weight", "index_daily", "idx_anns",
-        "share_float", "block_trade", "margin",
+        "share_float", "block_trade",
+        # margin 2026-11-15 起摘除 (t187: 零消费方+上游存档不可用), 见下 test
         "industry", "ci_member", "sw_daily",
         "fut_basic", "fut_daily", "fut_holding", "fut_wsr", "fut_settle",
         "fut_mapping", "ft_limit", "fut_weekly", "fut_monthly",
@@ -242,7 +243,7 @@ def test_pipeline_registry_contains_all_tables(pipeline):
         # 不再注册进 registry —— 见 test_cb_basic_is_skipped。
     }
     assert set(pipeline.registry.keys()) == expected
-    assert len(pipeline.registry) == 61  # t188: etf_sh_cons 摘除后 62→61
+    assert len(pipeline.registry) == 60  # t188 etf_sh_cons + t187 margin 两次摘除: 62→60
 
 
 def test_opt_daily_spec_uses_option_market_first_date(pipeline):
@@ -1295,6 +1296,14 @@ def test_sync_etf_share_size_fetches_for_trading_day(pipeline, cfg, fetcher):
     pipeline.run("etf_share_size")
 
     fetcher.fetch_etf_share_size.assert_called_once_with("20240102")
+
+
+def test_pipeline_registry_excludes_margin(pipeline):
+    # t187 (2026-11-15): margin = 交易所汇总 (1 行/天), 本仓零消费方 (t70_margin.py
+    # 读的是 margin_detail 按股表), 上游历史日期反复 upstream_pool_exhausted 不可回补,
+    # 每晚白烧预算 → 摘除同步目标。磁盘 108 分区保留。margin_detail 不受影响。
+    assert "margin" not in pipeline.registry
+    assert "margin_detail" in pipeline.registry
 
 
 def test_pipeline_registry_excludes_etf_sh_cons(pipeline):

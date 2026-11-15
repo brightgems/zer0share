@@ -73,12 +73,21 @@ def build_jobs(cfg, fetcher) -> list[SyncJob]:
             store=_part_dir(d, BLOCK_TRADE_SPEC),
             write_empty=True,
         ),
-        DailySyncJob(
-            table_name=MARGIN_SPEC.name, spec=MARGIN_SPEC,
-            fetch=fetcher.fetch_margin,
-            store=_part_dir(d, MARGIN_SPEC),
-            write_empty=True,
-        ),
+        # margin (交易所汇总融资融券, 1 行/天) 2026-11-15 摘除同步目标 (t187)
+        # 依据: ①本仓零消费方 —— t70_margin.py 读的是 margin_detail (按股),
+        #        交易所汇总从未被任何因子使用; ②上游存档不可用 —— 历史日期
+        #        (2011~2025) 反复返回 upstream_pool_exhausted, 实测
+        #        20120104/20140102/20160104/20200601 直取即有数但同步连续
+        #        失败退出, 逐日不具备可回补性; ③每晚白烧预算 + 报错噪声。
+        # 磁盘 108 分区 (2010/2018/2026 三段) 保留不删。
+        # 恢复方法: 取消下面注释, 并 `sync --table margin --include-missing`
+        #           (include_missing 已修为按 spec.first_date 全历史枚举, c3bb584)。
+        # DailySyncJob(
+        #     table_name=MARGIN_SPEC.name, spec=MARGIN_SPEC,
+        #     fetch=fetcher.fetch_margin,
+        #     store=_part_dir(d, MARGIN_SPEC),
+        #     write_empty=True,
+        # ),
         # 公告日含周末，按自然日逐日拉
         CalendarDateSyncJob(
             table_name=STK_HOLDERTRADE_SPEC.name, spec=STK_HOLDERTRADE_SPEC,
