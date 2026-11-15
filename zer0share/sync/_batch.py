@@ -206,6 +206,25 @@ def quarter_ends(start: str, end: str) -> list[str]:
     return out
 
 
+# 财报类「按报告期拉」的回看期数。报告期结束后 1~2 个月才陆续披露, 所以
+# 日常增量必须回看最近 2 期 (当期 + 上期补披露), 不能只按窗口里的季末。
+FIN_PERIODS_LOOKBACK = int(os.environ.get("ZER0SHARE_FIN_PERIODS", "2"))
+# 自动模式下最多扫几期, 防止陈旧游标把一轮拖成全历史 (显式回补不受此限)。
+AUTO_FIN_PERIODS = int(os.environ.get("ZER0SHARE_AUTO_FIN_PERIODS", "4"))
+
+
+def recent_periods(today: str, lookback: int) -> list[str]:
+    """今天之前 (含) 最近 lookback 个报告期, 升序。"""
+    y = int(today[:4])
+    out = []
+    for yy in (y, y - 1, y - 2):
+        for md in ("1231", "0930", "0630", "0331"):
+            d = f"{yy}{md}"
+            if d <= today:
+                out.append(d)
+    return sorted(out)[-lookback:] if lookback > 0 else []
+
+
 # ---------------------------------------------------------------- job 实现
 
 class BatchSyncJob(SyncJob):
@@ -501,6 +520,37 @@ class BatchSyncJob(SyncJob):
             return None, f"季度接口全部返回空: {detail}" if detail else "无季度需要下载"
         return pd.concat(all_dfs, ignore_index=True), ""
 
+    # ---- period: 按报告期拉全市场 (财报类) ------------------------------
+    def _fetch_periods(self, periods: list[str]):
+        """period=YYYYMMDD 一次拉全市场该报告期 (不翻页)。
+
+        与 _fetch_quarters 的区别只在语义: quarter 用窗口内的季末; period 用
+        「最近 N 个已到期的报告期」(见 _period_list), 因为财报在报告期结束后
+        1~2 个月才陆续披露, 窗口 [last+1, today] 里根本没有季末, 按季末拉会
+        永远空跑 (原实现对 stock 类不适用同一逻辑, 这正是不换引擎不行的地方)。
+
+        不翻页 (2026-11-15 实测): 该端点传 limit/offset 立即 `[upstream_pool_exhausted]`,
+        不传则整期一次返回且**不受 5000 行上限约束** (fina_indicator period=20260930
+        实测 6,701 行 > 5000)。所以这里 paginate=False, 行数照实打日志。
+        """
+        all_dfs, errs = [], {}
+        for p in periods:
+            df, err = _fetch_paged(self._pro, self.api_name, {"period": p, **self.extra_params},
+                                   paginate=False, sleep=self.sleep)
+            if err is not None:
+                errs[_err_key(err)] = errs.get(_err_key(err), 0) + 1
+            elif df is not None and len(df) > 0:
+                all_dfs.append(df)
+                logger.info(f"{self.table_name}: period={p} 返回 {len(df):,} 行")
+            time.sleep(self.sleep)
+        if not all_dfs:
+            detail = ", ".join(f"{k} x{v}" for k, v in errs.items())
+            return None, f"报告期接口全部返回空: {detail}" if detail else "无报告期需要下载"
+        if errs:
+            detail = ", ".join(f"{k} x{v}" for k, v in errs.items())
+            return pd.concat(all_dfs, ignore_index=True), detail
+        return pd.concat(all_dfs, ignore_index=True), ""
+
     # ---- window: 一次请求拿整段时间窗 (无交易日维度的公告类接口) -------
     def _run_window(self, rt: SyncRuntime, start_date: str | None,
                     end_date: str | None) -> None:
@@ -629,6 +679,23 @@ class BatchSyncJob(SyncJob):
                 return
             logger.info(f"{self.spec.name}: {start}~{end} 需拉 {len(codes)} 只")
             df, err = self._fetch_codes(codes, start, end, rt=rt)
+        elif self.kind == "period":
+            # 财报类: 按报告期拉全市场 (见 _fetch_periods)。
+            # 自动模式只回看最近 N 期 (披露期内的当期 + 上期修订); 显式
+            # --start-date 回补时按窗口内季末全量扫, 但自动模式上限 AUTO_FIN_PERIODS
+            # 期, 防止陈旧游标把一轮拖成全历史。
+            if start_date is None:
+                periods = recent_periods(end, FIN_PERIODS_LOOKBACK)
+                if len(periods) > AUTO_FIN_PERIODS:
+                    periods = periods[-AUTO_FIN_PERIODS:]
+            else:
+                periods = quarter_ends(start, end) or recent_periods(end, FIN_PERIODS_LOOKBACK)
+            if not periods:
+                logger.info(f"{self.spec.name}: {start}~{end} 无报告期")
+                return
+            logger.info(f"{self.spec.name}: {start}~{end} 需拉 {len(periods)} 个报告期 "
+                        f"{periods[0]}~{periods[-1]}")
+            df, err = self._fetch_periods(periods)
         else:  # quarter
             qs = quarter_ends(start, end)
             if not qs:
@@ -662,6 +729,12 @@ class BatchSyncJob(SyncJob):
                 )
             else:
                 rt.meta.clear_zero_progress(self.spec.name)
+            # 瞬时类 (池拥塞/网络) 冒泡上去, 让 sync_runner 的表级重试接住
+            # (2026-11-15): 否则一轮 4 张财报全被池拥塞打空, 整晚零产出而
+            # 重试机制根本没被触发 —— 早退分支吞掉了异常。
+            if err and any(k in str(err).lower() for k in
+                           ("upstream_pool_exhausted", "rate_limited", "timed out")):
+                raise RuntimeError(f"{self.spec.name} 本轮取数遇上游拥塞: {str(err)[:120]}")
             return
         rt.meta.clear_zero_progress(self.spec.name)
 
@@ -680,11 +753,17 @@ class BatchSyncJob(SyncJob):
         else:
             if self.kind == "stock":
                 rt.meta.clear_bulk_ckpt(self.spec.name)
-            frontier = advance_frontier(store, rt.meta.get_last_date(self.spec.name),
-                                        self._cadence_days(start, end, rt)
-                                        if self.kind == "date" else [end])
-            if frontier is not None:
-                rt.meta.update_last_date(self.spec.name, frontier)
+            if self.kind == "period":
+                # 按报告期拉是「截至今日的披露状态」快照, 游标语义就是今天;
+                # advance_frontier 找的是 end 这一天的分区 (period 表只有季末
+                # 分区), 硬套会让游标永远原地 -> 每轮重复拉。
+                rt.meta.update_last_date(self.spec.name, end)
+            else:
+                frontier = advance_frontier(store, rt.meta.get_last_date(self.spec.name),
+                                            self._cadence_days(start, end, rt)
+                                            if self.kind == "date" else [end])
+                if frontier is not None:
+                    rt.meta.update_last_date(self.spec.name, frontier)
         elapsed = time.monotonic() - started
         msg = (f"{self.spec.name} 同步完成\n"
                f"日期：{start} ~ {end}\n"

@@ -303,8 +303,25 @@ class DailySyncJob(SyncJob):
                 )
             return
 
+        # 自动模式的推进预算只该限制**要打请求的天数**, 不该限制扫过的日历天数。
+        # 2026-11-15 实测: fut_settle 历史分区其实已齐 (2019-05 起只缺最近 8 天),
+        # 游标却停在 20190520 —— 每轮从游标扫 250 天全是 store.exists 命中,
+        # success=0 / skipped=250, 连跑 8 轮才追上今天, 每轮 7s 白转还占预算。
+        # 这里先把磁盘已覆盖的前缀摘掉, 让预算落在第一个真缺口上。
+        if start_date is None and self.store is not None:
+            covered = 0
+            while covered < len(trading_days) and self.store.exists(trading_days[covered]):
+                covered += 1
+            if covered:
+                trading_days = trading_days[covered:]
+
         trading_days = plan_auto_window(trading_days, auto=start_date is None,
                                         budget=MAX_AUTO_DAYS_PER_RUN)
+
+        if not trading_days:
+            logger.info(f"{self.spec.name}: 区间内全部日期均已在盘, 无需取数")
+            rt.meta.update_last_date(self.spec.name, end)
+            return
 
         logger.info(
             f"{self.spec.name}: start {start} ~ {end}, "

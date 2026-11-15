@@ -67,6 +67,15 @@ BATCH_TABLES: dict[str, tuple[str, dict, str]] = {
     # ann_date/end_date。分区键取 ann_date (见 REPURCHASE_SPEC)
     "repurchase":       ("window", {}, "ann_date"),
     # ---- 逐只查 (财报类) ----
+    # 财报四表 (2026-11-15 实测结论):
+    #   income / balancesheet / cashflow / fina_indicator 对 period (以及
+    #     end_date / ann_date) 的无 ts_code 全市场查询在这个端点不可用:
+    #     16:43 实测 period=20260930 三次重试全 upstream_pool_exhausted,
+    #     另一次 Read timed out; 而 ts_code=000001.SZ&period=20260930 正常回 2 行。
+    #     上线过一次 kind="period" -> fina_indicator 连续 5 轮零进度, 已回退。
+    #   period 代码路径 (recent_periods / _fetch_periods / 游标语义) 保留待用:
+    #     若上游恢复全市场按报告期出数, 把下面任意一张表改成 "period" 即可,
+    #     并先单表直连验证 period=YYYYMMDD 不带 ts_code 的行数与耗时。
     "income":            ("stock", {}, "end_date"),
     "balancesheet":      ("stock", {}, "end_date"),
     "cashflow":          ("stock", {}, "end_date"),

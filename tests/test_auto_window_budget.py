@@ -143,3 +143,53 @@ def test_daily_sync_job_explicit_range_not_budget_limited(tmp_path):
     # 显式回补不得把在用游标拖回历史
     assert meta.get_last_date("daily_kline") == "20240112"
     meta.close()
+
+
+def test_budget_counts_fetch_days_not_calendar_days(tmp_path):
+    """已落盘的天不吃预算 (2026-11-15 fut_settle 实测)。
+
+    缺陷: 游标停在 20190520, 磁盘历史分区其实已齐 (只缺最近 8 天)。预算按日历
+    天数截断 250 天, 于是每轮全是 store.exists 命中 —— success=0 / skipped=250,
+    连跑 8 轮才追上今天, 每轮 7s 白转还占整轮预算。预算应只限制**要打请求的
+    天数**。
+    """
+    days = [f"202401{d:02d}" for d in range(2, 13)]     # 11 个交易日
+    rt, meta = _make_runtime(tmp_path, days)
+    store = DailyPartitionStore(tmp_path / "daily_kline")
+    # 前 9 天已在盘, 只缺最后 2 天; 游标却停在最早那天之前
+    for d in days[:9]:
+        store.write(d, pd.DataFrame({"ts_code": ["000001.SZ"], "trade_date": [d]}))
+    meta.update_last_date("daily_kline", "20240101")
+
+    fetch = MagicMock(side_effect=lambda d: pd.DataFrame(
+        {"ts_code": ["000001.SZ"], "trade_date": [d]}))
+    job = DailySyncJob(table_name="daily_kline", spec=DAILY_KLINE_SPEC,
+                       fetch=fetch, store=store)
+    with patch("zer0share.sync._jobs.time"), \
+         patch("zer0share.sync._jobs.MAX_AUTO_DAYS_PER_RUN", 4):
+        job.run(rt)
+
+    assert [c.args[0] for c in fetch.call_args_list] == days[9:], \
+        "只该为真缺口打请求, 不重取已落盘天"
+    assert meta.get_last_date("daily_kline") == days[-1], \
+        "一轮就该追上磁盘前沿, 不该按日历天数分 8 轮"
+    meta.close()
+
+
+def test_all_covered_jumps_cursor_without_any_fetch(tmp_path):
+    """区间全在盘时直接把游标推到 end, 不打任何请求。"""
+    days = [f"202401{d:02d}" for d in range(2, 13)]
+    rt, meta = _make_runtime(tmp_path, days)
+    store = DailyPartitionStore(tmp_path / "daily_kline")
+    for d in days:
+        store.write(d, pd.DataFrame({"ts_code": ["000001.SZ"], "trade_date": [d]}))
+    meta.update_last_date("daily_kline", "20240101")
+
+    fetch = MagicMock()
+    job = DailySyncJob(table_name="daily_kline", spec=DAILY_KLINE_SPEC,
+                       fetch=fetch, store=store)
+    job.run(rt)
+
+    fetch.assert_not_called()
+    assert meta.get_last_date("daily_kline") == days[-1]
+    meta.close()
