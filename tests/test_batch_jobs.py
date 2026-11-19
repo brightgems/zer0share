@@ -187,11 +187,16 @@ def test_weekly_and_monthly_share_path_prefix() -> None:
 
 def test_stock_partitioned_tables_declare_existing_columns() -> None:
     """逐只查表的 date_col 必须出现在 spec.columns 里, 否则 merge 找不到键。"""
-    for table, (kind, _extra, date_col) in BATCH_TABLES.items():
-        if kind != "stock":
+    for table, entry in BATCH_TABLES.items():
+        kind, _extra, date_col = entry[0], entry[1], entry[2]
+        if kind not in ("stock", "full_stock"):
             continue
+        # t210: entry 可带第 4 项 query_col (查询键 != 分区键), 两者都须在 columns。
         cols = list(_SPECS[table].columns)
         assert date_col in cols, f"{table}: date_col={date_col!r} 不在 spec.columns {cols}"
+        if len(entry) > 3 and entry[3]:
+            assert entry[3] in cols, (
+                f"{table}: query_col={entry[3]!r} 不在 spec.columns {cols}")
 
 
 def test_flush_accepts_empty_day_list() -> None:

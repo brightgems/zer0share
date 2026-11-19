@@ -254,6 +254,7 @@ class BatchSyncJob(SyncJob):
         trading_days_from=None,
         cadence: str | None = None,
         heal_thin: bool = False,
+        query_col: str | None = None,
     ):
         self.table_name = table_name
         self.spec = spec
@@ -262,6 +263,9 @@ class BatchSyncJob(SyncJob):
         self.kind = kind
         self.api_name = api_name or table_name
         self.date_col = date_col
+        # 查询列 ≠ 分区列 (t210): dividend 上游按 ann_date(公告日) 出数,
+        # 分区/merge 却必须落在 end_date(报告期)。None = 与 date_col 相同。
+        self.query_col = query_col or date_col
         self.codes = codes or []
         self.paginate = paginate
         self.supports_date_range = supports_date_range
@@ -294,7 +298,7 @@ class BatchSyncJob(SyncJob):
         last_beat = started
         for i, d in enumerate(dates):
             df, err = _fetch_paged(
-                self._pro, self.api_name, {self.date_col: d, **self.extra_params},
+                self._pro, self.api_name, {self.query_col: d, **self.extra_params},
                 paginate=self.paginate, sleep=self.sleep,
             )
             # 网络类失败原地退避重试 (2026-11-14): 上游 tl.kaixin8.top 单次请求
@@ -312,7 +316,7 @@ class BatchSyncJob(SyncJob):
                     break
                 time.sleep(RETRY_DELAYS[min(_attempt, len(RETRY_DELAYS) - 1)])
                 df, err = _fetch_paged(
-                    self._pro, self.api_name, {self.date_col: d, **self.extra_params},
+                    self._pro, self.api_name, {self.query_col: d, **self.extra_params},
                     paginate=self.paginate, sleep=self.sleep,
                 )
             if err is not None:
@@ -425,8 +429,14 @@ class BatchSyncJob(SyncJob):
             # per-request 节流仍保留 (并发摊薄后等效 QPS = workers/sleep);
             # rate_limited / pool_exhausted 是本仓库最常见形态, 单次失败不应
             # 让该股永久缺失 -> 原地退避重试 2 次。
-            params = {"ts_code": code, "start_date": start, "end_date": end,
-                      **self.extra_params}
+            if self.kind == "full_stock":
+                # 不传日期窗口: stk_rewards 的 start/end 过滤 end_date(报告期),
+                # 公告日新行挂在旧报告期下永远落不进滚动窗口 (t210); 上游又
+                # 忽略 period 参数, 只能按股全史 upsert 覆盖。
+                params = {"ts_code": code, **self.extra_params}
+            else:
+                params = {"ts_code": code, "start_date": start, "end_date": end,
+                          **self.extra_params}
             df, err = None, None
             for attempt in range(3):
                 df, err = _fetch_paged(self._pro, self.api_name, params,
@@ -652,8 +662,14 @@ class BatchSyncJob(SyncJob):
             if not days:
                 logger.info(f"{self.spec.name}: {start}~{end} 无交易日")
                 return
-            # 只补缺口: 已存在分区跳过 (重跑幂等, 不重复请求)
-            todo = [d for d in days if not store.exists(d)]
+            # 只补缺口: 已存在分区跳过 (重跑幂等, 不重复请求)。
+            # query_col ≠ date_col 时该跳过逻辑失效 (t210): 待查的是公告日,
+            # store.exists 查的是报告期分区 —— ann_date 撞上期末 (如 20261231)
+            # 会把当天公告静默跳过。此模式窗口只有几十天、一天一请求, 直接全拉。
+            if self.query_col != self.date_col:
+                todo = list(days)
+            else:
+                todo = [d for d in days if not store.exists(d)]
             if self.heal_thin:
                 # 残页分区自愈 (2026-11-14): 早期版本按股逐只拉 weekly/monthly 时
                 # 每个分区只落了头部几十~几百只 (实测 20261030/20261106 各 206 行,
@@ -672,13 +688,16 @@ class BatchSyncJob(SyncJob):
                 return
             logger.info(f"{self.spec.name}: {start}~{end} 需补 {len(todo)}/{len(days)} 天")
             df, err = self._fetch_dates(todo, rt=rt)
-        elif self.kind == "stock":
+        elif self.kind in ("stock", "full_stock"):
             codes = self.codes
             if not codes:
                 logger.info(f"{self.spec.name}: 无股票代码可拉取")
                 return
-            logger.info(f"{self.spec.name}: {start}~{end} 需拉 {len(codes)} 只")
-            df, err = self._fetch_codes(codes, start, end, rt=rt)
+            # full_stock: 窗口键固定 (ckpt 只按 win_start 匹配, 固定后跨周可续传);
+            # 取数本身不传窗口 (见 _fetch_codes.fetch_one)。
+            win = ("19900101", end) if self.kind == "full_stock" else (start, end)
+            logger.info(f"{self.spec.name}: {win[0]}~{win[1]} 需拉 {len(codes)} 只")
+            df, err = self._fetch_codes(codes, win[0], win[1], rt=rt)
         elif self.kind == "period":
             # 财报类: 按报告期拉全市场 (见 _fetch_periods)。
             # 自动模式只回看最近 N 期 (披露期内的当期 + 上期修订); 显式
@@ -751,7 +770,7 @@ class BatchSyncJob(SyncJob):
             logger.info(f"{self.spec.name}: 本轮截断, 游标保持 "
                         f"{rt.meta.get_last_date(self.spec.name)} 不动")
         else:
-            if self.kind == "stock":
+            if self.kind in ("stock", "full_stock"):
                 rt.meta.clear_bulk_ckpt(self.spec.name)
             if self.kind == "period":
                 # 按报告期拉是「截至今日的披露状态」快照, 游标语义就是今天;

@@ -15,6 +15,8 @@
 """
 from __future__ import annotations
 
+import os
+
 import pyarrow.parquet as pq
 from loguru import logger
 
@@ -30,9 +32,12 @@ from zer0share.catalog import (
 from zer0share.sync._batch import BatchSyncJob
 from zer0share.storage import DailyPartitionStore, SnapshotStore
 
-# 表名 -> (kind, 额外取数参数, date_col)
-# kind: date=按交易日批量 / stock=逐只 / quarter=按季末 / snapshot=一次性快照
-BATCH_TABLES: dict[str, tuple[str, dict, str]] = {
+# 表名 -> (kind, 额外取数参数, date_col[, query_col])
+# kind: date=按交易日批量 / stock=逐只 / full_stock=逐只全史(周更) /
+#       quarter=按季末 / snapshot=一次性快照
+# query_col (t210): 取数时传的日期参数名, 缺省 = date_col。用于「查询键 ≠
+#   分区键」的表 (dividend 按 ann_date 查、按 end_date 分区)。
+BATCH_TABLES: dict[str, tuple[str, dict, str, str] | tuple[str, dict, str]] = {
     # ---- 按日批量 (date=*) ----
     "moneyflow":        ("date", {}, "trade_date"),
     # weekly / monthly (2026-11-14): 接口支持 trade_date, 但只在该周期最后一个
@@ -80,12 +85,26 @@ BATCH_TABLES: dict[str, tuple[str, dict, str]] = {
     "balancesheet":      ("stock", {}, "end_date"),
     "cashflow":          ("stock", {}, "end_date"),
     "fina_indicator":    ("stock", {}, "end_date"),
-    "dividend":          ("stock", {}, "end_date"),
+    # dividend (t210, 2026-11-19 直连探针改 date): 上游新行按 ann_date(公告日)
+    # 到达, 但 start/end 窗口过滤的是 end_date(报告期) —— 逐只滚动窗口恒 0 行,
+    # 全表自 20261029 静默冻结。探针 (scratch/probe_t210.py): ann_date=20261118
+    # 返 12 行 (样本 end_date=20260930)、20261105 返 60+ 行 → 全市场按公告日
+    # 可用 (11-13 注释"ann_date 全市场不可用"仅对 fina_indicator period 成立)。
+    # 四元组第 4 项 = query_col: 查询用 ann_date, 分区/merge 仍落 end_date。
+    "dividend":          ("date", {}, "end_date", "ann_date"),
     "stk_holdernumber":  ("stock", {}, "end_date"),
     "top10_holders":     ("stock", {}, "end_date"),
     "top10_floatholders": ("stock", {}, "end_date"),
-    "stk_managers":      ("stock", {}, "ann_date"),
-    "stk_rewards":       ("stock", {}, "end_date"),
+    # stk_managers (t210): 分区键本就是 ann_date → 改按日全市场 (探针
+    # ann_date=20261118 返 40 行)。原 kind=stock 逐只 5924 请求/轮, 03:00
+    # 那轮 67/67 全被分钟级限流 minute_upstream_busy 打死; 按日 1 请求/天根治。
+    "stk_managers":      ("date", {}, "ann_date"),
+    # stk_rewards (t210): 上游无全市场模式 (探针 ann_date/无参/period 全
+    # pool_exhausted 或被忽略 → ts_code 无窗返 1428 行=全史, period 参数无效),
+    # 且 start/end 过滤 end_date 使滚动窗口恒 0。唯一可行 = 每周按股全史
+    # upsert (full_stock, 5924 只 ×~2.5s ÷6 workers ≈ 41min, 挂周日 cron
+    # weekly_full_zer0share.sh; 日更 --all 自动跳过, 不再贡献假失败)。
+    "stk_rewards":       ("full_stock", {}, "end_date"),
     # ---- 按季末查 ----
     "forecast":          ("quarter", {}, "end_date"),
     "fund_portfolio":    ("quarter", {}, "end_date"),
@@ -147,8 +166,11 @@ def build_batch_jobs(cfg, fetcher, codes: list[str] | None = None) -> list[Batch
     if pro is None:
         raise RuntimeError("fetcher 未暴露 pro 句柄, 无法批量取数")
 
+    weekly_full = os.environ.get("ZER0SHARE_WEEKLY_FULL") == "1"
     jobs: list[BatchSyncJob] = []
-    for name, (kind, extra, date_col) in BATCH_TABLES.items():
+    for name, entry in BATCH_TABLES.items():
+        kind, extra, date_col = entry[0], entry[1], entry[2]
+        query_col = entry[3] if len(entry) > 3 else None
         spec = _SPECS[name]
         if kind == "snapshot":
             if name in SNAPSHOT_SKIP:
@@ -161,10 +183,17 @@ def build_batch_jobs(cfg, fetcher, codes: list[str] | None = None) -> list[Batch
                 extra_params=extra,
             )
         else:
+            if kind == "full_stock" and not weekly_full:
+                # t210: 周更全史表日更跳过 (报表显式记录, 不是静默)。
+                logger.info(f"batch job {name}: full_stock 周更表, 日更跳过 "
+                            f"(周日 weekly_full_zer0share.sh, "
+                            f"ZER0SHARE_WEEKLY_FULL=1)")
+                continue
             store = _part_dir(d, spec)
             job = BatchSyncJob(
                 table_name=name, spec=spec, pro=pro, store=store,
                 kind=kind, api_name=name, date_col=date_col,
+                query_col=query_col,
                 codes=codes or [], extra_params=extra,
                 cadence=CADENCE_TABLES.get(name),
                 heal_thin=name in HEAL_THIN_TABLES,
