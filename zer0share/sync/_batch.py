@@ -35,6 +35,7 @@ from zer0share.query.repository import DailyTableSpec
 from zer0share.storage import DailyPartitionStore, SnapshotStore
 from zer0share.sync import SyncRuntime
 from zer0share.sync._jobs import (
+    EMPTY_CONFIRM_ROUNDS,
     SyncJob,
     PROGRESS_INTERVAL,
     advance_frontier,
@@ -282,6 +283,36 @@ class BatchSyncJob(SyncJob):
         self.heal_thin = heal_thin
 
     # ---- 取数 ------------------------------------------------------------
+    def _confirm_empty_day(self, d: str, rt: "SyncRuntime | None") -> bool:
+        """权威空分区 (t214, 同 t189 daily 引擎): 上游连续 EMPTY_CONFIRM_ROUNDS
+        轮对该日干净返回 0 行 (不是接口报错) -> 落空分区留痕、放行游标。
+
+        不落分区时 store.exists 恒 False, 该日每轮被重求且整轮零进度 ERROR
+        (stk_managers 11-19 三个公告断日, 12 连轮零进度)。写空仅限:
+          - 无错返回 (err is None 由调用点保证) 且 query_col == date_col
+            (公告日查询/报告期分区的表, 按查询日落分区是错的);
+          - d < today (当天上游可能还没出数, 不能提前判死)。
+        空分区只是"上游已权威回答暂无数据", 后续上游补数 merge 照常覆盖。
+        """
+        if (rt is None or rt.meta is None
+                or self.query_col != self.date_col
+                or d >= rt.calendar.today()):
+            return False
+        attempts = rt.meta.bump_empty_attempt(self.spec.name, d)
+        if attempts < EMPTY_CONFIRM_ROUNDS:
+            logger.info(
+                f"{self.spec.name}: {d} 上游干净空响应 "
+                f"(第 {attempts}/{EMPTY_CONFIRM_ROUNDS} 轮) -> 暂不落盘"
+            )
+            return False
+        self.store.write(d, pd.DataFrame())
+        rt.meta.clear_empty_attempt(self.spec.name, d)
+        logger.info(
+            f"{self.spec.name}: {d} 连续 {attempts} 轮干净空 "
+            f"-> 判定真无数据, 落空分区并放行游标"
+        )
+        return True
+
     def _fetch_dates(self, dates: list[str], rt: "SyncRuntime | None" = None):
         """按日期批量拉取。
 
@@ -326,6 +357,9 @@ class BatchSyncJob(SyncJob):
                 pending_days.append(d)
             else:
                 empty += 1
+                # 干净空 -> 尝试留痕 (t214): 连续确认的上游真空落空分区放行
+                # 游标, 否则公告断档日会永久重求 + 每轮 zero_progress ERROR。
+                self._confirm_empty_day(d, rt)
                 pending_days.append(d)
             time.sleep(self.sleep)
             _flush_ok = (
@@ -727,6 +761,13 @@ class BatchSyncJob(SyncJob):
             msg = f"{self.spec.name} 无新数据: {err}"
             logger.warning(msg)
             rt.notifier.send(msg)
+            # 全量扫完但零产出必须清 ckpt (t214): 这条早退是三条代码扫描
+            # 出口里唯一不经过 clear_bulk_ckpt 的 —— 0 行代码簇会把续扫点
+            # 永久钉死, 每轮跳过的头部代码再也看不到新公告 (fina_indicator
+            # 11-19 卡 5545/5924, 连续 12 轮零进度)。整表扫完 = 本窗口已
+            # 权威覆盖, 清零下轮从头扫; 截断轮保留 ckpt 语义不变。
+            if self.kind in ("stock", "full_stock") and not self._truncated:
+                rt.meta.clear_bulk_ckpt(self.spec.name)
             # 零进度告警 (2026-11-15): 这条早退分支是 BatchSyncJob 唯一的"整轮零
             # 产出"出口, 却一直只打一行 WARNING 就返回。缺陷实证: shibor 从
             # 20261102 起每晚走这里 (只 `shibor 无新数据: 9/9 天接口报错:
