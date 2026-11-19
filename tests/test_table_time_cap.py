@@ -95,7 +95,7 @@ def test_fetch_codes_stops_at_table_time_cap(tmp_path, monkeypatch):
     job = _stock_job(tmp_path, [f"{i:06d}.SZ" for i in range(100)])
     calls = {"n": 0}
 
-    def fake_fetch(pro, api_name, params, paginate=None, sleep=0):
+    def fake_fetch(pro, api_name, params, paginate=None, sleep=0, page_size=None):
         calls["n"] += 1
         return pd.DataFrame({"ts_code": [params["ts_code"]]}), None
 
@@ -122,7 +122,7 @@ def test_fetch_codes_without_cap_runs_all(tmp_path, monkeypatch):
     job = _stock_job(tmp_path, [f"{i:06d}.SZ" for i in range(12)])
     calls = {"n": 0}
 
-    def fake_fetch(pro, api_name, params, paginate=None, sleep=0):
+    def fake_fetch(pro, api_name, params, paginate=None, sleep=0, page_size=None):
         calls["n"] += 1
         return pd.DataFrame({"ts_code": [params["ts_code"]]}), None
 
@@ -165,7 +165,7 @@ def test_fetch_codes_writes_checkpoint_on_truncation(tmp_path, monkeypatch):
     meta = MetaStore(tmp_path / "meta.duckdb")
     job = _stock_job(tmp_path, [f"{i:06d}.SZ" for i in range(100)])
 
-    def fake_fetch(pro, api_name, params, paginate=None, sleep=0):
+    def fake_fetch(pro, api_name, params, paginate=None, sleep=0, page_size=None):
         return pd.DataFrame({"ts_code": [params["ts_code"]]}), None
 
     monkeypatch.setattr(_batch, "_fetch_paged", fake_fetch)
@@ -185,7 +185,7 @@ def test_fetch_codes_writes_checkpoint_on_truncation(tmp_path, monkeypatch):
     # 下轮同窗口从断点续: 不应再请求已完成的那些
     seen = []
 
-    def fake_fetch2(pro, api_name, params, paginate=None, sleep=0):
+    def fake_fetch2(pro, api_name, params, paginate=None, sleep=0, page_size=None):
         seen.append(params["ts_code"])
         return pd.DataFrame({"ts_code": [params["ts_code"]]}), None
 

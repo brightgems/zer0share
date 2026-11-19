@@ -256,6 +256,7 @@ class BatchSyncJob(SyncJob):
         cadence: str | None = None,
         heal_thin: bool = False,
         query_col: str | None = None,
+        page_size: int | None = None,
     ):
         self.table_name = table_name
         self.spec = spec
@@ -269,6 +270,10 @@ class BatchSyncJob(SyncJob):
         self.query_col = query_col or date_col
         self.codes = codes or []
         self.paginate = paginate
+        # 上游单请求行数上限可能小于全局 PAGE_SIZE (t213: fina_indicator 逐只
+        # 无窗口 limit=5000 仍只回 100 行, offset 翻页可用)。设小 page_size
+        # 后自动翻页以该页大小判满, 防止把 100 行截断当成真实全史。
+        self.page_size = page_size or PAGE_SIZE
         self.supports_date_range = supports_date_range
         self.sleep = sleep
         self.extra_params = extra_params or {}
@@ -330,7 +335,7 @@ class BatchSyncJob(SyncJob):
         for i, d in enumerate(dates):
             df, err = _fetch_paged(
                 self._pro, self.api_name, {self.query_col: d, **self.extra_params},
-                paginate=self.paginate, sleep=self.sleep,
+                page_size=self.page_size, paginate=self.paginate, sleep=self.sleep,
             )
             # 网络类失败原地退避重试 (2026-11-14): 上游 tl.kaixin8.top 单次请求
             # 超时/池耗尽很常见 (实测同一天首次 Read timed out、20s 后重试返
@@ -348,7 +353,7 @@ class BatchSyncJob(SyncJob):
                 time.sleep(RETRY_DELAYS[min(_attempt, len(RETRY_DELAYS) - 1)])
                 df, err = _fetch_paged(
                     self._pro, self.api_name, {self.query_col: d, **self.extra_params},
-                    paginate=self.paginate, sleep=self.sleep,
+                    page_size=self.page_size, paginate=self.paginate, sleep=self.sleep,
                 )
             if err is not None:
                 errs[_err_key(err)] = errs.get(_err_key(err), 0) + 1
@@ -474,7 +479,7 @@ class BatchSyncJob(SyncJob):
             df, err = None, None
             for attempt in range(3):
                 df, err = _fetch_paged(self._pro, self.api_name, params,
-                                       paginate=self.paginate, sleep=0)
+                                       page_size=self.page_size, paginate=self.paginate, sleep=0)
                 if err is None:
                     break
                 msg = str(err)
@@ -553,7 +558,7 @@ class BatchSyncJob(SyncJob):
         all_dfs, errs = [], {}
         for q in quarters:
             df, err = _fetch_paged(self._pro, self.api_name, {"period": q, **self.extra_params},
-                                   paginate=self.paginate, sleep=self.sleep)
+            page_size=self.page_size, paginate=self.paginate, sleep=self.sleep)
             if err is not None:
                 errs[_err_key(err)] = errs.get(_err_key(err), 0) + 1
             elif df is not None and len(df) > 0:

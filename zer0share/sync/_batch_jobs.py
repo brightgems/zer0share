@@ -37,7 +37,9 @@ from zer0share.storage import DailyPartitionStore, SnapshotStore
 #       quarter=按季末 / snapshot=一次性快照
 # query_col (t210): 取数时传的日期参数名, 缺省 = date_col。用于「查询键 ≠
 #   分区键」的表 (dividend 按 ann_date 查、按 end_date 分区)。
-BATCH_TABLES: dict[str, tuple[str, dict, str, str] | tuple[str, dict, str]] = {
+# page_size (t213, 第 5 项): 上游单请求行数硬上限 < PAGE_SIZE 的表
+#   (fina_indicator 只回 100 行) 用它强制按小页翻页。
+BATCH_TABLES: dict[str, tuple] = {
     # ---- 按日批量 (date=*) ----
     "moneyflow":        ("date", {}, "trade_date"),
     # weekly / monthly (2026-11-14): 接口支持 trade_date, 但只在该周期最后一个
@@ -84,7 +86,18 @@ BATCH_TABLES: dict[str, tuple[str, dict, str, str] | tuple[str, dict, str]] = {
     "income":            ("stock", {}, "end_date"),
     "balancesheet":      ("stock", {}, "end_date"),
     "cashflow":          ("stock", {}, "end_date"),
-    "fina_indicator":    ("stock", {}, "end_date"),
+    # fina_indicator (t213, 2026-11-19 巡检探针): 与 dividend(t210) 同族的
+    # end_date 窗口语义 + 全市场模式被拒 (ann_date/end_date 无 ts_code 全
+    # pool_exhausted) —— 游标越过 20260930 后逐只窗口恒 0 行, 结构性冻死
+    # 直到 2027-01。全市场不可用而全史可用: 逐只无窗口返 100 行 (<5000
+    # 非截断, 11-19 探针), 即真实全史。改 full_stock 挂周日周更 (同
+    # stk_rewards); 日更跳过不再伪装进度 (t201 教训)。income/balancesheet/
+    # cashflow 游标仍在窗内未冻结, 暂不动, 若复发同改。
+    # 第 5 项 page_size=100: 上游对 fina_indicator 单请求硬性只回 100 行
+    # (limit=5000 实测仍 100, offset=200 可取到 1998 年老行) —— 000001.SZ
+    # 全史 235 行, 不翻页会静默丢 57%。五元组 = (kind, extra, date_col,
+    # query_col, page_size)。
+    "fina_indicator":    ("full_stock", {}, "end_date", None, 100),
     # dividend (t210, 2026-11-19 直连探针改 date): 上游新行按 ann_date(公告日)
     # 到达, 但 start/end 窗口过滤的是 end_date(报告期) —— 逐只滚动窗口恒 0 行,
     # 全表自 20261029 静默冻结。探针 (scratch/probe_t210.py): ann_date=20261118
@@ -171,6 +184,7 @@ def build_batch_jobs(cfg, fetcher, codes: list[str] | None = None) -> list[Batch
     for name, entry in BATCH_TABLES.items():
         kind, extra, date_col = entry[0], entry[1], entry[2]
         query_col = entry[3] if len(entry) > 3 else None
+        page_size = entry[4] if len(entry) > 4 else None
         spec = _SPECS[name]
         if kind == "snapshot":
             if name in SNAPSHOT_SKIP:
@@ -194,6 +208,7 @@ def build_batch_jobs(cfg, fetcher, codes: list[str] | None = None) -> list[Batch
                 table_name=name, spec=spec, pro=pro, store=store,
                 kind=kind, api_name=name, date_col=date_col,
                 query_col=query_col,
+                page_size=page_size,
                 codes=codes or [], extra_params=extra,
                 cadence=CADENCE_TABLES.get(name),
                 heal_thin=name in HEAL_THIN_TABLES,

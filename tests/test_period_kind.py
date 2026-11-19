@@ -44,11 +44,15 @@ def test_financial_kind_per_table() -> None:
     上游对这个按报告期取全市场的入口时好时坏 (一次返 6,701 行, 更多时候
     upstream_pool_exhausted), 挂上就是连续多轮零进度。默认全部留 stock,
     谁要启用先直连验证, 别让 nightly 变成空转。
+    t213 (2026-11-19): fina_indicator 逐只窗口恒 0 行结构性冻死, 改
+    full_stock 周更 + page_size=100 翻页 (上游单请求硬只回 100 行)。
     """
     kind = {t: BATCH_TABLES[t][0] for t in
             ("income", "balancesheet", "cashflow", "fina_indicator")}
-    assert set(kind.values()) == {"stock"}
+    assert kind["fina_indicator"] == "full_stock"
+    assert {kind["income"], kind["balancesheet"], kind["cashflow"]} == {"stock"}
     assert BATCH_TABLES["fina_indicator"][2] == "end_date"
+    assert list(BATCH_TABLES["fina_indicator"])[4] == 100  # page_size
     assert _SPECS["fina_indicator"].date_column == "end_date"
 
 

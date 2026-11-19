@@ -234,16 +234,19 @@ def test_pipeline_registry_contains_all_tables(pipeline):
         # ---- batch 引擎 (吸收 bulk) ----
         "weekly", "monthly", "moneyflow", "margin_detail", "hk_hold",
         "top_list", "top_inst", "index_dailybasic", "cb_daily",
-        "income", "balancesheet", "cashflow", "fina_indicator", "dividend",
+        "income", "balancesheet", "cashflow", "dividend",
         "forecast", "stk_holdernumber", "top10_holders", "top10_floatholders",
-        "stk_managers", "stk_rewards", "fund_portfolio",
+        "stk_managers", "fund_portfolio",
         "shibor", "repurchase", "fund_share", "repo_daily",
+        # stk_rewards(t210) / fina_indicator(t213) 是 full_stock 周更全史表,
+        # 仅在 ZER0SHARE_WEEKLY_FULL=1 时注册 (周日 weekly_full_zer0share.sh),
+        # 默认日更 registry 不含它们。
         # cb_basic 2026-11-13 起走 SNAPSHOT_SKIP (上游无参数调用必报
         # invalid_params, 且历史分区按 list_date 一券一分区, 与快照语义冲突),
         # 不再注册进 registry —— 见 test_cb_basic_is_skipped。
     }
     assert set(pipeline.registry.keys()) == expected
-    assert len(pipeline.registry) == 60  # t188 etf_sh_cons + t187 margin 两次摘除: 62→60
+    assert len(pipeline.registry) == 58  # 60 − (stk_rewards + fina_indicator full_stock 周更, t210/t213)
 
 
 def test_opt_daily_spec_uses_option_market_first_date(pipeline):
