@@ -128,8 +128,9 @@ class _MemberDraft:
     draft 文件, 次日/下轮重试续跑; 凑齐 expected 前 job 保持红着。
     """
 
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, key_cols: tuple[str, ...] = ("l1_code", "is_new")):
         self._path = path
+        self._key_cols = list(key_cols)
         self.frames: list[pd.DataFrame] = []
         self.done: set[tuple] = set()
         self._adds = 0
@@ -138,7 +139,7 @@ class _MemberDraft:
                 old = pd.read_parquet(path)
                 if not old.empty:
                     self.frames = [old]
-                    self.done = {tuple(t) for t in old[["l1_code", "is_new"]].drop_duplicates().to_numpy()}
+                    self.done = {tuple(t) for t in old[self._key_cols].drop_duplicates().to_numpy()}
             except Exception as e:  # noqa: BLE001
                 logger.warning(f"成员断点稿 {path} 读取失败: {e}, 从零开始")
 
@@ -150,14 +151,14 @@ class _MemberDraft:
         if df.empty:
             self.frames, self.done = [], set()
             return
-        keep = pd.Series([k in expected for k in map(tuple, df[["l1_code", "is_new"]].to_numpy())], index=df.index)
+        keep = pd.Series([k in expected for k in map(tuple, df[self._key_cols].to_numpy())], index=df.index)
         df = df[keep.to_numpy()]
         self.frames = [df] if not df.empty else []
-        self.done = {tuple(t) for t in df[["l1_code", "is_new"]].drop_duplicates().to_numpy()} if not df.empty else set()
+        self.done = {tuple(t) for t in df[self._key_cols].drop_duplicates().to_numpy()} if not df.empty else set()
 
     def add(self, df: pd.DataFrame) -> None:
         self.frames.append(df)
-        self.done |= {tuple(t) for t in df[["l1_code", "is_new"]].drop_duplicates().to_numpy()}
+        self.done |= {tuple(t) for t in df[self._key_cols].drop_duplicates().to_numpy()}
         self._adds += 1
         if self._adds % 5 == 0:  # 周期落盘: 被 timeout 截杀也不丢进度
             self.save()
