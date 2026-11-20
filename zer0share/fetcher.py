@@ -1,7 +1,9 @@
 import tushare as ts
 import pandas as pd
 import requests
+import tempfile
 import time
+from pathlib import Path
 from loguru import logger
 
 import zer0share.dateutil as dateutil
@@ -89,6 +91,91 @@ FUTURES_EXCHANGES = ["CZCE", "SHFE", "DCE", "CFFEX", "INE", "GFEX"]
 FUT_INDEX_CODES = ["NHCI.NH", "NHAI.NH", "NHMI.NH"]
 
 OPTIONS_EXCHANGES = ["SSE", "SZSE", "CFFEX", "DCE", "SHFE", "CZCE"]
+
+
+_POOL_WAITS_S = (30, 60, 30)
+MEMBER_ROUND_BUDGET_S = 420  # 成分循环单轮时间预算, 剩余靠 draft 跨轮续跑
+
+
+def _pool_retry(fn, *, what, tries=3, waits=_POOL_WAITS_S):
+    """单发取数 + pool 退避重试。
+
+    pool_exhausted 是代理池的"伪 429" (2026-11-20 实测): 单发能过, 连续
+    几发即挂, 30-60s 后额度回血 —— 与"该查询模式未开放"的恒定失败不同,
+    必须逐发退避而不是整表推倒重来 (整表重试会把已成功的调用再烧一遍额度)。
+    """
+    last = None
+    for i in range(tries):
+        try:
+            return fn()
+        except Exception as e:  # noqa: BLE001
+            msg = str(e)
+            if "pool_exhausted" not in msg and "timed out" not in msg:
+                raise
+            last = e
+            w = waits[min(i, len(waits) - 1)]
+            logger.warning(f"{what} 上游池限流: {w}s 后单发重试 ({i + 1}/{tries})")
+            time.sleep(w)
+    assert last is not None
+    raise last
+
+
+class _MemberDraft:
+    """行业成分抓取断点稿: 按 (l1_code, is_new) 键跨轮累计, 全量凑齐才清稿。
+
+    index_member_all / ci_index_member 在主端点池配额极低 (2026-11-20 实测:
+    首发能过, 循环几发即死), 单轮拉不完全量。每轮能啃多少啃多少, 进度落
+    draft 文件, 次日/下轮重试续跑; 凑齐 expected 前 job 保持红着。
+    """
+
+    def __init__(self, path: Path):
+        self._path = path
+        self.frames: list[pd.DataFrame] = []
+        self.done: set[tuple] = set()
+        self._adds = 0
+        if path.exists():
+            try:
+                old = pd.read_parquet(path)
+                if not old.empty:
+                    self.frames = [old]
+                    self.done = {tuple(t) for t in old[["l1_code", "is_new"]].drop_duplicates().to_numpy()}
+            except Exception as e:  # noqa: BLE001
+                logger.warning(f"成员断点稿 {path} 读取失败: {e}, 从零开始")
+
+    def prune(self, expected: set) -> None:
+        """丢弃草稿里已不在 expected 键集的旧行 (行业分类版本调整)。"""
+        if not self.frames:
+            return
+        df = pd.concat(self.frames, ignore_index=True)
+        if df.empty:
+            self.frames, self.done = [], set()
+            return
+        keep = pd.Series([k in expected for k in map(tuple, df[["l1_code", "is_new"]].to_numpy())], index=df.index)
+        df = df[keep.to_numpy()]
+        self.frames = [df] if not df.empty else []
+        self.done = {tuple(t) for t in df[["l1_code", "is_new"]].drop_duplicates().to_numpy()} if not df.empty else set()
+
+    def add(self, df: pd.DataFrame) -> None:
+        self.frames.append(df)
+        self.done |= {tuple(t) for t in df[["l1_code", "is_new"]].drop_duplicates().to_numpy()}
+        self._adds += 1
+        if self._adds % 5 == 0:  # 周期落盘: 被 timeout 截杀也不丢进度
+            self.save()
+
+    def frame(self) -> pd.DataFrame:
+        return pd.concat(self.frames, ignore_index=True) if self.frames else pd.DataFrame()
+
+    def save(self) -> None:
+        df = self.frame()
+        if df.empty:
+            return
+        self._path.parent.mkdir(parents=True, exist_ok=True)
+        df.to_parquet(self._path)
+
+    def clear(self) -> None:
+        self.frames, self.done = [], set()
+        if self._path.exists():
+            self._path.unlink()
 
 
 class TushareFetcher:
@@ -684,10 +771,9 @@ class TushareFetcher:
         # 同 fut_basic: 主端点 fields 投影 13 列上限 (2026-11-12 实测 19 列挂 /
         # 12 列返回 12,838 行), 二分拆列。
         df = _fetch_with_field_split(
-            lambda cols, offset=None, limit=None: self._pro.opt_basic(
-                exchange=exchange,
-                fields=",".join(cols),
-            ),
+            lambda cols, offset=None, limit=None: _pool_retry(
+                lambda: self._pro.opt_basic(exchange=exchange, fields=",".join(cols)),
+                what=f"opt_basic({exchange})", tries=2),
             OPT_BASIC_COLS, key_cols=["ts_code"],
         )
         return _select_columns_or_empty(df, OPT_BASIC_COLS)
@@ -723,28 +809,62 @@ class TushareFetcher:
         result = pd.concat(frames, ignore_index=True)
         return result[SW_CLASSIFY_COLS]
 
-    def fetch_sw_member(self) -> pd.DataFrame:
-        frames = []
+    def fetch_sw_member(self, draft_path: str | Path | None = None) -> pd.DataFrame:
+        """申万一级成分 (双版本)。draft_path 给定时断点续跑: 每轮只啃没啃动的键。
+
+        主端点 index_member_all 池配额极低 (2026-11-20 实测: 首发能过,
+        循环几发即死), 整表单轮全量不现实 —— 逐发 _pool_retry + 断点稿,
+        凑齐前 job 保持失败让下一轮继续。不带 fields 会 invalid_params /
+        列投影超上限 (2026-11-12 实测; 11 列 fields 正常)。
+        """
+        if draft_path is None:
+            draft_path = Path(tempfile.mkdtemp(prefix="zs_sw_member_")) / "draft.parquet"
+        draft = _MemberDraft(Path(draft_path))
+        l1_lists: list[list[str]] = []
+        expected: set[tuple] = set()
         for src in self.SW_VERSIONS:
-            l1_df = self._pro.index_classify(level="L1", src=src,
-                                             fields=",".join(SW_CLASSIFY_COLS))
+            l1_df = _pool_retry(
+                lambda src=src: self._pro.index_classify(
+                    level="L1", src=src, fields=",".join(SW_CLASSIFY_COLS)),
+                what=f"index_classify({src})")
             if l1_df is None or l1_df.empty:
                 continue
-            l1_codes = l1_df["index_code"].tolist()
-            logger.info(f"拉取申万行业成分({src}): {len(l1_codes)} 个一级行业")
-            for l1_code in l1_codes:
+            codes = l1_df["index_code"].tolist()
+            l1_lists.append(codes)
+            expected |= {(c, n) for c in codes for n in ("Y", "N")}
+            logger.info(f"拉取申万行业成分({src}): {len(codes)} 个一级行业")
+        draft.prune(expected)
+        logger.info(f"sw_member 断点稿: 需 {len(expected)} 键, 已完成 {len(draft.done)}")
+        t0, over_budget = time.monotonic(), False
+        for codes in l1_lists:
+            for l1_code in codes:
                 for is_new in ("Y", "N"):
-                    # 主端点 index_member_all 不带 fields 会 invalid_params /
-                    # 列投影超上限 (2026-11-12 实测; 11 列 fields 正常)。
-                    df = self._pro.index_member_all(l1_code=l1_code, is_new=is_new,
-                                                    fields=",".join(SW_MEMBER_COLS))
-                    time.sleep(0.2)
+                    if (l1_code, is_new) in draft.done:
+                        continue
+                    if time.monotonic() - t0 > MEMBER_ROUND_BUDGET_S:
+                        over_budget = True
+                        break
+                    df = _pool_retry(
+                        lambda c=l1_code, n=is_new: self._pro.index_member_all(
+                            l1_code=c, is_new=n, fields=",".join(SW_MEMBER_COLS)),
+                        what=f"index_member_all({l1_code}/{is_new})", tries=2)
                     if df is not None and not df.empty:
-                        frames.append(df)
-        if not frames:
+                        draft.add(df)
+                    time.sleep(0.2)
+            if over_budget:
+                break
+        draft.save()
+        missing = expected - draft.done
+        if missing:
+            raise RuntimeError(
+                f"index_member_all 断点稿 {len(draft.done)}/{len(expected)} 未凑齐"
+                f" (缺 {len(missing)} 键, 超预算={over_budget}), 下一轮续跑")
+        result = draft.frame()
+        draft.clear()
+        if result.empty:
             return pd.DataFrame(columns=SW_MEMBER_COLS)
         result = (
-            pd.concat(frames, ignore_index=True)
+            result
             .drop_duplicates(subset=["ts_code", "l3_code", "in_date"], keep="last")
             .reset_index(drop=True)
         )
@@ -762,27 +882,53 @@ class TushareFetcher:
         )
         return _select_columns_or_empty(df, SW_DAILY_COLS)
 
-    def fetch_ci_member(self) -> pd.DataFrame:
+    def fetch_ci_member(self, draft_path: str | Path | None = None) -> pd.DataFrame:
         # 主端点 ci_index_member 不带 fields 时断时续 (2026-11-12 实测同一请求
         # 6 连 invalid_params / 隔 25s 又 4 成 —— 投影超限与限速伪装混在一起)。
-        # 显式带 11 列 fields (≤13 上限) 稳定返回。
+        # 显式带 11 列 fields (≤13 上限) 稳定返回。2026-11-20 起叠加断点续跑:
+        # 池配额低 (首发能过, 循环几发即死), 逐发退避 + draft 跨轮累计。
         _f = ",".join(CI_MEMBER_COLS)
-        initial_df = self._pro.ci_index_member(fields=_f)
+        initial_df = _pool_retry(lambda: self._pro.ci_index_member(fields=_f),
+                                 what="ci_index_member(基线)")
         if initial_df is None or initial_df.empty:
             return pd.DataFrame(columns=CI_MEMBER_COLS)
         l1_codes = initial_df["l1_code"].unique().tolist()
         logger.info(f"拉取中信行业成分: {len(l1_codes)} 个一级行业")
-        frames = []
+        if draft_path is None:
+            draft_path = Path(tempfile.mkdtemp(prefix="zs_ci_member_")) / "draft.parquet"
+        draft = _MemberDraft(Path(draft_path))
+        expected = {(c, n) for c in l1_codes for n in ("Y", "N")}
+        draft.prune(expected)
+        logger.info(f"ci_member 断点稿: 需 {len(expected)} 键, 已完成 {len(draft.done)}")
+        t0, over_budget = time.monotonic(), False
         for l1_code in l1_codes:
+            if over_budget:
+                break
             for is_new in ("Y", "N"):
-                df = self._pro.ci_index_member(l1_code=l1_code, is_new=is_new, fields=_f)
-                time.sleep(0.2)
+                if (l1_code, is_new) in draft.done:
+                    continue
+                if time.monotonic() - t0 > MEMBER_ROUND_BUDGET_S:
+                    over_budget = True
+                    break
+                df = _pool_retry(
+                    lambda c=l1_code, n=is_new: self._pro.ci_index_member(
+                        l1_code=c, is_new=n, fields=_f),
+                    what=f"ci_index_member({l1_code}/{is_new})", tries=2)
                 if df is not None and not df.empty:
-                    frames.append(df)
-        if not frames:
+                    draft.add(df)
+                time.sleep(0.2)
+        draft.save()
+        missing = expected - draft.done
+        if missing:
+            raise RuntimeError(
+                f"ci_index_member 断点稿 {len(draft.done)}/{len(expected)} 未凑齐"
+                f" (缺 {len(missing)} 键, 超预算={over_budget}), 下一轮续跑")
+        result = draft.frame()
+        draft.clear()
+        if result.empty:
             return pd.DataFrame(columns=CI_MEMBER_COLS)
         result = (
-            pd.concat(frames, ignore_index=True)
+            result
             .drop_duplicates(subset=["ts_code", "l3_code", "in_date"], keep="last")
             .reset_index(drop=True)
         )

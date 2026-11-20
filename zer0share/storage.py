@@ -654,6 +654,17 @@ class SnapshotStore:
 
     def write(self, df: pd.DataFrame) -> None:
         self._path.parent.mkdir(parents=True, exist_ok=True)
+        # 空表守卫: ci_member 曾在上游半死状态下被 0 行覆盖 (2026-11-16),
+        # 非空快照只许被非空数据替换, 空结果宁可让 job 红着。
+        if df is None or df.empty:
+            if self._path.exists():
+                try:
+                    existing = pq.read_table(self._path).num_rows
+                except Exception:  # noqa: BLE001
+                    existing = 0
+                if existing > 0:
+                    raise ValueError(
+                        f"拒绝用空表覆盖非空快照: {self._path} (已有 {existing} 行)")
         pq.write_table(pa.Table.from_pandas(df, preserve_index=False), self._path)
 
     def read(self) -> pd.DataFrame:

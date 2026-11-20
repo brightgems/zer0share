@@ -177,7 +177,8 @@ def build_jobs(cfg, fetcher) -> list[SyncJob]:
     return [
         IndustrySyncJob(
             fetch_classify=fetcher.fetch_sw_classify,
-            fetch_member=fetcher.fetch_sw_member,
+            fetch_member=lambda: fetcher.fetch_sw_member(
+                draft_path=d / "stock" / "industry" / "sw_member" / "data.parquet.draft"),
             store_classify=SnapshotStore(d / "stock" / "industry" / "sw_classify" / "data.parquet"),
             store_member=SnapshotStore(d / "stock" / "industry" / "sw_member" / "data.parquet"),
         ),
@@ -188,7 +189,8 @@ def build_jobs(cfg, fetcher) -> list[SyncJob]:
         SnapshotSyncJob(
             table_name=CI_MEMBER_SPEC.name,
             spec=CI_MEMBER_SPEC,
-            fetch=fetcher.fetch_ci_member,
+            fetch=lambda: fetcher.fetch_ci_member(
+                draft_path=d / "stock" / "industry" / "ci_member" / "data.parquet.draft"),
             store=SnapshotStore(d / "stock" / "industry" / "ci_member" / "data.parquet"),
         ),
     ]
