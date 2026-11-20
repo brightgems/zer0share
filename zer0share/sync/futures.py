@@ -1,4 +1,6 @@
 import time
+from pathlib import Path
+
 import pandas as pd
 from loguru import logger
 
@@ -45,13 +47,32 @@ class FutBasicSyncJob(SyncJob):
 
 
 class FutWeeklyDetailSyncJob(SyncJob):
-    """Bug1+Bug2 fix: check existence before fetch; graceful up-to-date return."""
+    """Bug1+Bug2 fix: check existence before fetch; graceful up-to-date return.
+
+    周级 skip-and-advance (2026-11-20): 上游对个别周 (如 201550) 回
+    invalid_params —— 疑似无数据/周历差异伪装。原实现单周异常即 raise,
+    专属回补会永久撞同一堵墙 (fut_settle 死锁同款)。这类周记 tombstone
+    跳过, 其余周继续推进。
+    """
     table_name = "fut_weekly_detail"
     supports_date_range = True
 
-    def __init__(self, fetch, store: DailyPartitionStore):
+    def __init__(self, fetch, store: DailyPartitionStore, tombstone_path=None):
         self._fetch = fetch
         self._store = store
+        self._tomb_path = Path(tombstone_path) if tombstone_path else None
+
+    def _load_tombstones(self) -> set[str]:
+        if self._tomb_path and self._tomb_path.exists():
+            return set(self._tomb_path.read_text().split())
+        return set()
+
+    def _tombstone(self, week_num: str, reason: str) -> None:
+        logger.warning(f"fut_weekly_detail {week_num} 记 tombstone 跳过: {reason}")
+        if self._tomb_path:
+            self._tomb_path.parent.mkdir(parents=True, exist_ok=True)
+            with self._tomb_path.open("a") as f:
+                f.write(f"{week_num}\n")
 
     def run(self, rt: SyncRuntime, start_date=None, end_date=None) -> None:
         today = rt.calendar.today()
@@ -73,15 +94,20 @@ class FutWeeklyDetailSyncJob(SyncJob):
         logger.info(f"fut_weekly_detail 同步开始: {start} ~ {end}, 共 {len(weeks)} 个周")
         success = skipped_existing = 0
         frontier = last
+        tombstones = self._load_tombstones()
 
         for week_num, week_start in weeks:
             if self._store.exists(week_start):  # Bug1 fix: check before fetch
                 skipped_existing += 1
                 continue
+            if str(week_num) in tombstones:
+                continue
             try:
                 df = self._fetch(week_num)
                 time.sleep(0.2)
                 if df.empty:
+                    self._tombstone(week_num, "空返回 (视为无数据周)")
+                    tombstones.add(str(week_num))
                     continue
                 self._store.write(week_start, df)
                 if frontier is None or week_start > frontier:
@@ -89,6 +115,10 @@ class FutWeeklyDetailSyncJob(SyncJob):
                     frontier = week_start
                 success += 1
             except Exception as e:
+                if "invalid_params" in str(e):
+                    self._tombstone(week_num, f"invalid_params: {e}")
+                    tombstones.add(str(week_num))
+                    continue
                 logger.error(f"fut_weekly_detail {week_num} 同步失败: {e}")
                 rt.notifier.send(f"fut_weekly_detail 同步失败\n周：{week_num}｜{e}")
                 raise
@@ -148,5 +178,6 @@ def build_jobs(cfg, fetcher) -> list[SyncJob]:
         FutWeeklyDetailSyncJob(
             fetch=fetcher.fetch_fut_weekly_detail,
             store=DailyPartitionStore(fd / "fut_weekly_detail"),
+            tombstone_path=fd / "fut_weekly_detail" / "skipped_weeks.txt",
         ),
     ]
