@@ -139,7 +139,7 @@ class _MemberDraft:
                 old = pd.read_parquet(path)
                 if not old.empty:
                     self.frames = [old]
-                    self.done = {tuple(t) for t in old[self._key_cols].drop_duplicates().to_numpy()}
+                    self.done = {tuple(t)[: len(self._key_cols)] for t in old[self._key_cols].to_numpy()}
             except Exception as e:  # noqa: BLE001
                 logger.warning(f"成员断点稿 {path} 读取失败: {e}, 从零开始")
 
@@ -163,11 +163,31 @@ class _MemberDraft:
         if self._adds % 5 == 0:  # 周期落盘: 被 timeout 截杀也不丢进度
             self.save()
 
+    def add_empty(self, *key) -> None:
+        """键确认返回空集 (上游本无该股/该行业成员) —— 记墓碑行入稿。
+        否则空键永远进不了 done, 每天多轮重试同一空键永不收敛
+        (2026-11-20: ci_member 卡 59/60, industry 卡 61/64 即是此因)。"""
+        row = {c: v for c, v in zip(self._key_cols, key)}
+        row["_draft_empty"] = True
+        self.frames.append(pd.DataFrame([row]))
+        self.done.add(tuple(key))
+        self._adds += 1
+        if self._adds % 5 == 0:
+            self.save()
+
     def frame(self) -> pd.DataFrame:
-        return pd.concat(self.frames, ignore_index=True) if self.frames else pd.DataFrame()
+        if not self.frames:
+            return pd.DataFrame()
+        df = pd.concat(self.frames, ignore_index=True)
+        if "_draft_empty" in df.columns:
+            df = df[df["_draft_empty"] != True].drop(columns=["_draft_empty"])  # noqa: E712
+        return df
 
     def save(self) -> None:
-        df = self.frame()
+        # 注意: 落盘必须含墓碑行 (frame() 会剔除它们), 用原始 concat
+        if not self.frames:
+            return
+        df = pd.concat(self.frames, ignore_index=True)
         if df.empty:
             return
         self._path.parent.mkdir(parents=True, exist_ok=True)
@@ -851,6 +871,8 @@ class TushareFetcher:
                         what=f"index_member_all({l1_code}/{is_new})", tries=2)
                     if df is not None and not df.empty:
                         draft.add(df)
+                    else:
+                        draft.add_empty(l1_code, is_new)
                     time.sleep(0.2)
             if over_budget:
                 break
@@ -917,6 +939,8 @@ class TushareFetcher:
                     what=f"ci_index_member({l1_code}/{is_new})", tries=2)
                 if df is not None and not df.empty:
                     draft.add(df)
+                else:
+                    draft.add_empty(l1_code, is_new)
                 time.sleep(0.2)
         draft.save()
         missing = expected - draft.done
