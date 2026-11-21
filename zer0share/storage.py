@@ -256,6 +256,20 @@ class MetaStore:
                 updated_at  TIMESTAMP
             )
         """)
+        # 股级冷却 (t197-ii, 2026-11-21): 逐只 stock 表每晚固定全扫 5923 只,
+        # 而单只一年只披露 4 次财报 —— 绝大多数请求注定返回 0 行, 纯属浪费
+        # fair 预算。查过且 0 行的股票进入 N 天冷却 (默认 7, env
+        # ZER0SHARE_STOCK_COOLDOWN_DAYS, 0=关闭), 期内直接跳过; 拿到新行的
+        # 股票立即解除冷却 (披露季保持活跃)。
+        self._conn.execute("""
+            CREATE TABLE IF NOT EXISTS stock_cool (
+                table_name   VARCHAR,
+                ts_code      VARCHAR,
+                cooled_until VARCHAR,
+                updated_at   TIMESTAMP,
+                PRIMARY KEY (table_name, ts_code)
+            )
+        """)
         # 连续零进度轮次 (2026-11-14 t189): 整轮 success=0 且游标没动、但仍有未落盘日,
         # 就是"一个字都没推进"。etf_share_size 靠这个形态静默停更一个月 (每晚只有一行
         # INFO)。按 (表) 记连续轮次, 跨轮持久 —— 单轮偶发不算病, 连续才算。
@@ -291,6 +305,32 @@ class MetaStore:
 
     def clear_bulk_ckpt(self, table_name: str) -> None:
         self._conn.execute("DELETE FROM bulk_ckpt WHERE table_name = ?", [table_name])
+
+    # ---- 股级冷却 (t197-ii) ----
+    def cooled_codes(self, table_name: str, ref_date: str) -> set[str]:
+        """ref_date (YYYYMMDD) 仍在冷却期内的股票集合; 顺带清过期行防膨胀。"""
+        self._conn.execute(
+            "DELETE FROM stock_cool WHERE table_name = ? AND cooled_until < ?",
+            [table_name, ref_date])
+        rows = self._conn.execute(
+            "SELECT ts_code FROM stock_cool WHERE table_name = ? AND cooled_until >= ?",
+            [table_name, ref_date]).fetchall()
+        return {r[0] for r in rows}
+
+    def set_cool(self, table_name: str, codes, cooled_until: str) -> None:
+        if not codes:
+            return
+        self._conn.executemany(
+            "INSERT OR REPLACE INTO stock_cool (table_name, ts_code, cooled_until, updated_at) "
+            "VALUES (?, ?, ?, now())",
+            [[table_name, c, cooled_until] for c in codes])
+
+    def uncool(self, table_name: str, codes) -> None:
+        if not codes:
+            return
+        self._conn.executemany(
+            "DELETE FROM stock_cool WHERE table_name = ? AND ts_code = ?",
+            [[table_name, c] for c in codes])
 
     def get_last_date(self, table_name: str) -> str | None:
         row = self._conn.execute(

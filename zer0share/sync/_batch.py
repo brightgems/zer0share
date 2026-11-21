@@ -459,6 +459,21 @@ class BatchSyncJob(SyncJob):
                 logger.info(f"{self.table_name}: 按股续传 {start}~{end}, "
                             f"跳过前 {resume_idx} 只")
                 codes = codes[resume_idx:]
+        # t197-ii 股级冷却: 逐只 stock 表 0 行股票 N 天内不再重复请求 (full_stock
+        # 全史周更要全量覆盖, 不启用)。0=env 关闭。
+        cool_days = 0
+        if meta is not None and self.kind == "stock":
+            cool_days = int(os.environ.get("ZER0SHARE_STOCK_COOLDOWN_DAYS", "7"))
+        cooled_set: set = set()
+        cooled_until = ""
+        if cool_days > 0 and meta is not None:
+            cooled_set = meta.cooled_codes(self.table_name, end)
+            cooled_in_scope = cooled_set & set(codes)
+            if cooled_in_scope:
+                logger.info(f"{self.table_name}: 冷却中 {len(cooled_in_scope)} 只"
+                            f" (≤{cool_days}d 前查过且 0 行), 跳过不耗请求")
+            from datetime import date as _date, timedelta as _td
+            cooled_until = (_date.today() + _td(days=cool_days)).strftime("%Y%m%d")
         total_codes = len(codes)
         workers = max(1, int(os.environ.get("ZER0SHARE_STOCK_WORKERS", "6")))
         chunk = max(workers, workers * 4)
@@ -468,6 +483,8 @@ class BatchSyncJob(SyncJob):
             # per-request 节流仍保留 (并发摊薄后等效 QPS = workers/sleep);
             # rate_limited / pool_exhausted 是本仓库最常见形态, 单次失败不应
             # 让该股永久缺失 -> 原地退避重试 2 次。
+            if code in cooled_set:
+                return None, "cooled"  # t197-ii: 冷却中 (近期查过且 0 行), 不发请求
             if self.kind == "full_stock":
                 # 不传日期窗口: stk_rewards 的 start/end 过滤 end_date(报告期),
                 # 公告日新行挂在旧报告期下永远落不进滚动窗口 (t210); 上游又
@@ -494,10 +511,13 @@ class BatchSyncJob(SyncJob):
         from concurrent.futures import ThreadPoolExecutor
         done_n = 0          # codes[:done_n] 已收结果 (严格有序, 断点即此处)
         truncated = False
+        skip_n = 0
+        cool_pending: list = []
+        uncool_pending: list = []
         with ThreadPoolExecutor(max_workers=workers) as pool:
             while done_n < total_codes and not truncated:
                 batch = codes[done_n:done_n + chunk]
-                for df, err in pool.map(fetch_one, batch):
+                for code, (df, err) in zip(batch, pool.map(fetch_one, batch)):
                     _cap = effective_cap()
                     if _cap > 0 and time.monotonic() - started >= _cap:
                         # 逐只表最容易失控: top10_floatholders 实测 5921 只 × 2.5s
@@ -521,13 +541,23 @@ class BatchSyncJob(SyncJob):
                             meta.set_bulk_ckpt(self.table_name, start, end,
                                                resume_idx + done_n)
                         break
-                    if err is not None:
+                    if err == "cooled":
+                        skip_n += 1
+                    elif err is not None:
                         errs[_err_key(err)] = errs.get(_err_key(err), 0) + 1
                     elif df is not None and len(df) > 0:
                         all_dfs.append(df)
+                        uncool_pending.append(code)   # 有新行: 披露季保持活跃
                     else:
                         empty += 1
+                        cool_pending.append(code)     # 0 行: 进冷却
                     done_n += 1
+                if cool_days > 0 and meta is not None and (cool_pending or uncool_pending):
+                    # 每 chunk 落一次冷却状态: 截断轮已扫部分同样生效
+                    meta.set_cool(self.table_name, cool_pending, cooled_until)
+                    meta.uncool(self.table_name, uncool_pending)
+                    cool_pending.clear()
+                    uncool_pending.clear()
                 if done_n and (done_n % (PROGRESS_INTERVAL * 2) < chunk
                                or done_n == total_codes):
                     total_rows = sum(len(x) for x in all_dfs)
@@ -550,7 +580,9 @@ class BatchSyncJob(SyncJob):
             summary += f"; 其余 {len(codes) - sum(errs.values())} 只成功"
         logger.info(
             f"{self.table_name}: 取数完成 {len(all_dfs)}/{len(codes)} 只 "
-            f"{sum(len(x) for x in all_dfs):,} 行, 耗时 {time.monotonic() - started:.0f}s"
+            f"{sum(len(x) for x in all_dfs):,} 行"
+            + (f" (冷却跳过 {skip_n} 只)" if skip_n else "")
+            + f", 耗时 {time.monotonic() - started:.0f}s"
         )
         return pd.concat(all_dfs, ignore_index=True), summary
 
