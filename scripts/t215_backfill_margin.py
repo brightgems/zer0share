@@ -55,11 +55,13 @@ D0_DEFAULT = "20100331"     # 两融业务起点
 # 的频率很高 (2010 段实测 4/12 日), 且**按日不按轮** —— 死等 30/120/300 阶梯会把
 # 单日成本抬到 30s+ (3934 日 = 32h)。改为「单发一次过 → 记入 deferred → 全表过完
 # 再回扫 N 轮」: 拥塞日聚在一起时一轮回扫就能带走, 未拥塞日毫秒级通过。
-# 连续 3 次拥塞视为池整体不可用, 全表暂停 90s 再继续 (拥塞窗口以分钟计)。
-POOL_STREAK_PAUSE = 90
+# 连续 3 次拥塞视为池整体不可用, 全表暂停 60s 再继续 (拥塞窗口以分钟计)。
+POOL_STREAK_PAUSE = 30
+POOL_HIT_SLEEP = 4          # 单次拥塞: 小退即走, 不阻塞全表
 POOL_PASSES = 3
-PASS_SLEEP = 60
-SLEEP = 0.2
+PASS_SLEEP = 45
+SLEEP = 1.2                 # 频率闸: 0.2s 连发会被池判拥塞 (2026-11-21 实测
+                            # 连发 199 日全撞墙, 而间隔 1s 的手工探针 3/3 成功)
 SAVE_EVERY = 100
 
 
@@ -90,12 +92,17 @@ def main() -> int:
     ap.add_argument("--force", action="store_true", help="覆盖已有非空分区")
     ap.add_argument("--until-time", default=None, help="HH:MM 到点优雅退出")
     ap.add_argument("--max-requests", type=int, default=0)
+    ap.add_argument("--recent-first", action="store_true",
+                    help="从最新日期往回扫: 近年数据是两融因子研究的主战场, "
+                         "远年历史拥塞更严重, 放后面")
     args = ap.parse_args()
 
     cal = calendar(args.d0, args.d1 or "20991231")
     have = existing()
     todo = [d for d in cal
             if args.force or have.get(d, 0) <= 0]
+    if args.recent_first:
+        todo = sorted(todo, reverse=True)
     print(f"日历 {cal[0]}..{cal[-1]} 共 {len(cal)} 交易日; "
           f"已有 {len(cal) - len(todo)}; 待补 {len(todo)}", flush=True)
     if args.dry_run or not todo:
@@ -159,6 +166,8 @@ def main() -> int:
                           f"({d})", flush=True)
                     time.sleep(POOL_STREAK_PAUSE)
                     pool_streak = 0
+                else:
+                    time.sleep(POOL_HIT_SLEEP)
                 continue
             else:
                 report["failed"][d] = payload
