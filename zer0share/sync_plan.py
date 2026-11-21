@@ -67,13 +67,13 @@ JOB_TABLES: frozenset[str] = frozenset({
     "basic", "trade_cal", "index_weight",
     # 股票维度小表 (job 侧有 retry + 通知, 且已按 catalog 路径落盘)
     "daily_kline", "adj_factor", "daily_basic",
-    "stock_st", "share_float", "block_trade", "margin",
+    "stock_st", "share_float", "block_trade",
     "stk_limit", "suspend_d", "stk_holdertrade",
     # 指数 / 行业
     "index_daily", "idx_anns", "sw_daily", "ci_member", "industry",
     # ETF
     "etf_basic", "etf_index", "fund_daily", "fund_adj",
-    "etf_share_size", "etf_sh_cons",
+    "etf_share_size",
     # RiceQuant
     "ricequant_basic", "ricequant_stock_minute",
     "ricequant_etf_basic", "ricequant_etf_minute",
@@ -91,11 +91,11 @@ TOPICS: dict[str, tuple[str, ...]] = {
     "quote": (
         "daily_kline", "weekly", "monthly", "adj_factor", "daily_basic",
         "stk_limit", "suspend_d", "stock_st", "share_float", "block_trade",
-        "margin", "stk_holdertrade",
+        "stk_holdertrade",
     ),
     "fundflow": (
         "moneyflow",
-        "margin", "margin_detail", "hk_hold",
+        "margin_detail", "hk_hold",
     ),
     "toplist": ("top_list", "top_inst"),
     "finance": (
@@ -111,7 +111,7 @@ TOPICS: dict[str, tuple[str, ...]] = {
     "fund": (
         "fund_portfolio", "fund_share",
         "fund_daily", "fund_adj", "etf_basic", "etf_index",
-        "etf_share_size", "etf_sh_cons",
+        "etf_share_size",
     ),
     "macro": ("shibor", "repurchase", "repo_daily"),
     "futures": (
@@ -122,7 +122,7 @@ TOPICS: dict[str, tuple[str, ...]] = {
     "options": ("opt_basic", "opt_daily"),
     "etf": (
         "etf_basic", "etf_index", "fund_daily", "fund_adj",
-        "etf_share_size", "etf_sh_cons",
+        "etf_share_size",
     ),
     "ricequant": (
         "ricequant_basic", "ricequant_stock_minute",
@@ -149,7 +149,7 @@ LEGACY_FLAG_TABLES: dict[str, tuple[str, ...]] = {
     "stock": (
         "basic", "trade_cal", "daily_kline", "adj_factor", "daily_basic",
         "stock_st", "suspend_d", "stk_limit", "share_float", "block_trade",
-        "margin", "stk_holdertrade", "index_daily", "index_weight", "idx_anns",
+        "stk_holdertrade", "index_daily", "index_weight", "idx_anns",
         "industry", "sw_daily", "ci_member",
     ),
     "futures": (
@@ -159,7 +159,7 @@ LEGACY_FLAG_TABLES: dict[str, tuple[str, ...]] = {
     ),
     "options": ("opt_basic", "opt_daily"),
     "etf": (
-        "fund_daily", "fund_adj", "etf_share_size", "etf_sh_cons",
+        "fund_daily", "fund_adj", "etf_share_size",
         "etf_basic", "etf_index",
     ),
     "ricequant": (
@@ -169,6 +169,18 @@ LEGACY_FLAG_TABLES: dict[str, tuple[str, ...]] = {
 }
 
 ALL_TOPICS: tuple[str, ...] = tuple(TOPICS)
+
+# 已摘除同步目标的表 (磁盘存量保留, 不再发请求)。
+# 用途: CLI 对"未知表"给出可读原因, 避免用户以为表名拼错。
+REMOVED_TABLES: dict[str, str] = {
+    "margin": (
+        "交易所汇总融资融券 — 本仓零消费方 (两融因子读 margin_detail), "
+        "上游历史日不可回补, 2026-11-15 摘除 (t187)"
+    ),
+    "etf_sh_cons": (
+        "上游 offset 分页已死, 本仓零消费方, 2026-11-15 摘除 (t188)"
+    ),
+}
 
 
 @dataclass(frozen=True)

@@ -222,7 +222,6 @@ def test_sync_etf_flag_calls_etf_tables():
         "fund_daily",
         "fund_adj",
         "etf_share_size",
-        "etf_sh_cons",
         "etf_basic",
         "etf_index",
     ]
@@ -443,17 +442,14 @@ def test_sync_etf_share_size_accepts_date_range():
     )
 
 
-def test_sync_etf_sh_cons_accepts_date_range():
+def test_sync_etf_sh_cons_rejected_as_removed():
+    """etf_sh_cons 已于 2026-11-15 摘除同步目标 (t188): CLI 报可读原因, 不发请求。"""
     pipeline = _mock_pipeline_for(_job_tables())
-    result = _invoke_sync(
-        ["--table", "etf_sh_cons", "--start-date", "20240101", "--end-date", "20240131"],
-        pipeline,
-    )
+    result = _invoke_sync(["--table", "etf_sh_cons"], pipeline)
 
-    assert result.exit_code == 0
-    pipeline.run.assert_called_once_with(
-        "etf_sh_cons", start_date="20240101", end_date="20240131"
-    )
+    assert result.exit_code != 0
+    assert "已摘除" in result.output
+    pipeline.run.assert_not_called()
 
 
 # ------------------------------------------------------------------ 其它命令
@@ -1117,41 +1113,32 @@ def test_sync_etf_share_size_accepts_date_range():
     )
 
 
-def test_sync_etf_sh_cons_calls_pipeline():
+def test_sync_removed_tables_rejected_with_reason():
+    """已摘除的表 (margin t187 / etf_sh_cons t188) 点名时报原因, 不走 pipeline。"""
+    runner = CliRunner()
+    pipeline = _make_mock_pipeline()
+
+    for table in ("etf_sh_cons", "margin"):
+        with patch("zer0share.cli._make_pipeline", return_value=pipeline):
+            result = runner.invoke(cli, ["sync", "--table", table])
+
+        assert result.exit_code != 0
+        assert table in result.output and "已摘除" in result.output
+    pipeline.run.assert_not_called()
+
+
+def test_sync_stock_flag_excludes_removed_margin():
+    """margin 摘除后不再出现在 --stock 展开清单里 (否则每晚白烧预算)。"""
     runner = CliRunner()
     pipeline = _make_mock_pipeline()
 
     with patch("zer0share.cli._make_pipeline", return_value=pipeline):
-        result = runner.invoke(cli, ["sync", "--table", "etf_sh_cons"])
+        result = runner.invoke(cli, ["sync", "--stock"])
 
     assert result.exit_code == 0
-    pipeline.run.assert_called_once_with("etf_sh_cons", start_date=None, end_date=None)
-
-
-def test_sync_etf_sh_cons_accepts_date_range():
-    runner = CliRunner()
-    pipeline = _make_mock_pipeline()
-
-    with patch("zer0share.cli._make_pipeline", return_value=pipeline):
-        result = runner.invoke(
-            cli,
-            [
-                "sync",
-                "--table",
-                "etf_sh_cons",
-                "--start-date",
-                "20240101",
-                "--end-date",
-                "20240131",
-            ],
-        )
-
-    assert result.exit_code == 0
-    pipeline.run.assert_called_once_with(
-        "etf_sh_cons",
-        start_date="20240101",
-        end_date="20240131",
-    )
+    called = [c.args[0] for c in pipeline.run.call_args_list]
+    assert "margin" not in called
+    assert "margin_detail" not in called  # 不同表, 也不该被 --stock 展开
 
 
 def test_sync_etf_calls_etf_tables():
@@ -1166,7 +1153,6 @@ def test_sync_etf_calls_etf_tables():
         "fund_daily",
         "fund_adj",
         "etf_share_size",
-        "etf_sh_cons",
         "etf_basic",
         "etf_index",
     ]

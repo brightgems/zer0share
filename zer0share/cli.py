@@ -101,7 +101,6 @@ ETF_TABLES = [
     "fund_daily",
     "fund_adj",
     "etf_share_size",
-    "etf_sh_cons",
     "etf_basic",
     "etf_index",
 ]
@@ -117,7 +116,6 @@ STOCK_TABLES = [
     "stk_limit",
     "share_float",
     "block_trade",
-    "margin",
     "stk_holdertrade",
     "index_daily",
     "index_weight",
@@ -278,6 +276,14 @@ def sync(
             canonical.append(name)
 
     unknown = [t for t in canonical if t not in SP.PLANS]
+    removed = [t for t in unknown if t in SP.REMOVED_TABLES]
+    if removed:
+        raise click.UsageError(
+            "已摘除同步目标: "
+            + "; ".join(f"{t} — {SP.REMOVED_TABLES[t]}" for t in removed)
+            + "。磁盘存量保留, 可用 catalog spec 直接读; 如需恢复请先取消对应 "
+              "sync 模块里注释掉的 job。"
+        )
     if unknown:
         raise click.UsageError(
             f"未知表: {','.join(unknown)}｜用 'zer0share sync --help' 查看主题清单"
