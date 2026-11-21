@@ -1124,7 +1124,11 @@ def test_sync_opt_basic_writes_to_options_subdir(pipeline, cfg, fetcher):
 
 
 def test_sync_opt_basic_calls_all_exchanges(pipeline, cfg, fetcher):
-    fetcher.fetch_opt_basic.return_value = pd.DataFrame()
+    # 每个交易所都要真给非空数据: 断点稿语义下, 空响应 = 该交易所没凑齐 -> job 必须报错
+    fetcher.fetch_opt_basic.side_effect = lambda exchange: pd.DataFrame({
+        "ts_code": [f"9000{exchange}"], "symbol": [exchange],
+        "exchange": [exchange], "name": ["x"],
+    })
     _setup_trade_cal_sse(pipeline, cfg)
 
     with patch("zer0share.sync.options.time.sleep"):
@@ -1146,7 +1150,10 @@ def test_sync_opt_basic_failure_sends_alert_and_raises(pipeline, cfg, fetcher, n
 
 
 def test_sync_opt_basic_runs_on_non_trading_day(pipeline, cfg, fetcher, notifier):
-    fetcher.fetch_opt_basic.return_value = pd.DataFrame()
+    fetcher.fetch_opt_basic.side_effect = lambda exchange: pd.DataFrame({
+        "ts_code": [f"9000{exchange}"], "symbol": [exchange],
+        "exchange": [exchange], "name": ["x"],
+    })
     _setup_non_trading_day(pipeline, cfg)
     with patch("zer0share.sync.options.time.sleep"):
         pipeline.run("opt_basic")

@@ -791,12 +791,27 @@ class TushareFetcher:
         logger.debug(f"拉取期权合约: exchange={exchange}")
         # 同 fut_basic: 主端点 fields 投影 13 列上限 (2026-11-12 实测 19 列挂 /
         # 12 列返回 12,838 行), 二分拆列。
+        #
+        # 分页必须真传 offset/limit (2026-11-21 定位的池耗尽真因): 主端点
+        # opt_basic 无参数单发即返回满 12,000 行 (实测 SSE 12,850 / SZSE 8,538 /
+        # CFFEX 10,660, 全部超单页上限), 而原先的 lambda 把 _fetch_paged 传来的
+        # offset/limit 丢掉 -> 每页都拿回同一批 12,000 行, `len(nxt) < page_size`
+        # 永不成立, 一口气翻满 max_pages=200 页 × 6 交易所 = 1,200 次重复请求,
+        # 直接把代理池打空 -> [upstream_pool_exhausted] -> opt_basic 自 11-03 起
+        # 0 分区。同期 opt_daily 正常, 说明 license 无问题, 是分页缺陷。
         df = _fetch_with_field_split(
             lambda cols, offset=None, limit=None: _pool_retry(
-                lambda: self._pro.opt_basic(exchange=exchange, fields=",".join(cols)),
+                lambda: self._pro.opt_basic(
+                    exchange=exchange,
+                    fields=",".join(cols),
+                    **({"limit": limit, "offset": offset} if offset is not None else {}),
+                ),
                 what=f"opt_basic({exchange})", tries=2),
             OPT_BASIC_COLS, key_cols=["ts_code"],
         )
+        # 翻页边界可能因上游排序变动而重复, 按 ts_code 去重 (保留最后一条)
+        if df is not None and len(df):
+            df = df.drop_duplicates(subset=["ts_code"], keep="last").reset_index(drop=True)
         return _select_columns_or_empty(df, OPT_BASIC_COLS)
 
     def fetch_opt_daily(self, trade_date: str) -> pd.DataFrame:

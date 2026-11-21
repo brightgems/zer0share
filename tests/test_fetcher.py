@@ -1759,3 +1759,40 @@ def test_fetch_margin_marks_missing_columns_na(mock_pro):
 
     assert list(df.columns) == MARGIN_COLS
     assert df["rqmcl"].isna().all()
+
+
+# ---- opt_basic 分页 (2026-11-21: 池耗尽真因是 offset/limit 没传下去) ----
+def _opt_basic_page(n: int, start: int = 0) -> pd.DataFrame:
+    return pd.DataFrame({
+        "ts_code": [f"100{i:05d}.SH" for i in range(start, start + n)],
+        "symbol": [f"510300C{i:05d}" for i in range(start, start + n)],
+        "exchange": ["SSE"] * n,
+    })
+
+
+def test_fetch_opt_basic_forwards_offset_and_limit(mock_pro):
+    """主端点 opt_basic 单发即满 12,000 行; 不传 offset/limit 会翻 200 次同页把池打空。"""
+    mock_pro.opt_basic.side_effect = [_opt_basic_page(5000), _opt_basic_page(300, 5000)]
+    fetcher = TushareFetcher("fake_token")
+
+    df = fetcher.fetch_opt_basic("SSE")
+
+    assert len(df) == 5300
+    calls = mock_pro.opt_basic.call_args_list
+    assert len(calls) == 2, "满页必须翻页, 不满页必须停"
+    assert "offset" not in calls[0].kwargs, "首页不带 offset (原调用形态)"
+    assert calls[1].kwargs["offset"] == 5000 and calls[1].kwargs["limit"] == 5000
+
+
+def test_fetch_opt_basic_dedupes_page_boundary(mock_pro):
+    """上游排序抖动时翻页边界会重复, 必须按 ts_code 去重。"""
+    mock_pro.opt_basic.side_effect = [
+        _opt_basic_page(5000),
+        _opt_basic_page(300, 4900),      # 100 行与首页重叠
+    ]
+    fetcher = TushareFetcher("fake_token")
+
+    df = fetcher.fetch_opt_basic("SSE")
+
+    assert len(df) == 5200
+    assert df["ts_code"].is_unique

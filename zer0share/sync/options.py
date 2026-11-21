@@ -26,6 +26,12 @@ class OptBasicSyncJob(SyncJob):
     def run(self, rt: SyncRuntime, start_date=None, end_date=None) -> None:
         from zer0share.fetcher import _MemberDraft
         today = rt.calendar.today()
+        # 当日已取全 -> 直接返回 (2026-11-21): 快照表一轮日内重跑不该再烧一轮
+        # 6 交易所 × 数页的池额度 (opt_basic 单发 12,000 行, 全量 221,063 条)。
+        last = rt.meta.get_last_date(self.table_name)
+        if last is not None and str(last).replace("-", "") >= str(today).replace("-", ""):
+            logger.info(f"opt_basic 今日已同步 (last_date={last}), 跳过")
+            return
         draft = _MemberDraft(self._draft_path, key_cols=("exchange",))
         expected = {(e,) for e in OPTIONS_EXCHANGES}
         draft.prune(expected)
