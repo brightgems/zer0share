@@ -5,7 +5,7 @@ import time
 from datetime import date
 from unittest.mock import call, patch
 
-from zer0share.fetcher import TushareFetcher
+from zer0share.fetcher import PaginationStalled, TushareFetcher
 
 
 BASIC_COLS = [
@@ -1796,3 +1796,32 @@ def test_fetch_opt_basic_dedupes_page_boundary(mock_pro):
 
     assert len(df) == 5200
     assert df["ts_code"].is_unique
+
+
+# ---- 翻页护栏 (2026-11-21 opt_basic): offset 不通 → 原地打转必须报错 ----
+def test_fetch_paged_raises_when_page_repeats(mock_pro):
+    """调用方吞掉 offset 时, 每页都是同一批满页数据; 不许继续烧 200 页额度。"""
+    same = _opt_basic_page(5000)
+    mock_pro.opt_basic.return_value = same
+    fetcher = TushareFetcher("fake_token")
+
+    with pytest.raises(PaginationStalled, match="翻页无进展"):
+        fetcher.fetch_opt_basic("SSE")
+
+    assert mock_pro.opt_basic.call_count == 2, "第 2 页就该炸, 不能烧到 max_pages"
+
+
+def test_fetch_fut_basic_forwards_offset_and_limit(mock_pro):
+    """fut_basic 与 opt_basic 同类缺陷 (lambda 吞参数), 一并透传。"""
+    mock_pro.fut_basic.side_effect = [
+        pd.DataFrame({"ts_code": [f"IF{i:04d}.CFX" for i in range(5000)]}),
+        pd.DataFrame({"ts_code": ["IF9999.CFX"]}),
+    ]
+    fetcher = TushareFetcher("fake_token")
+
+    df = fetcher.fetch_fut_basic("CFFEX")
+
+    assert len(df) == 5001
+    calls = mock_pro.fut_basic.call_args_list
+    assert "offset" not in calls[0].kwargs
+    assert calls[1].kwargs["offset"] == 5000 and calls[1].kwargs["limit"] == 5000

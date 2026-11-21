@@ -677,6 +677,7 @@ class TushareFetcher:
                 exchange=exchange,
                 fut_type=fut_type,
                 fields=",".join(cols),
+                **(dict(offset=offset, limit=limit) if offset is not None else {}),
             ),
             FUT_BASIC_COLS, key_cols=["ts_code"],
         )
@@ -1001,6 +1002,16 @@ class OffsetCapReached(RuntimeError):
     """上游 offset 硬上限已到但最后一页仍是满页 —— 分页无法取全, 需更细分片。"""
 
 
+class PaginationStalled(RuntimeError):
+    """翻页拿回与上一页完全相同的行 —— 分页参数没传导到底层请求的指纹。
+
+    opt_basic 2026-11-21: lambda 吞掉 offset/limit, 每页重复返回同一批 12,000
+    行, `len(nxt) < page_size` 永不成立, 翻满 200 页 × 6 交易所 = 1,200 次重复
+    请求把代理池打空, 整表 20 天 0 分区。这个护栏让同类缺陷在第 2 页就炸出来,
+    而不是烧光额度后报一个误导性的 upstream_pool_exhausted。
+    """
+
+
 class FieldProjectionCapReached(RuntimeError):
     """单次请求的 fields 投影超过该端点上限 (实测 stock_basic/etf_basic = 13 列)。
 
@@ -1067,6 +1078,14 @@ def _fetch_with_field_split(call, columns: list[str], *, key_cols: list[str],
         return merged
 
 
+def _page_fingerprint(df) -> tuple:
+    """一页数据的内容指纹: (行数, 首行, 末行)。用于识别'翻页原地打转'。"""
+    if df is None or len(df) == 0:
+        return ()
+    return (len(df), tuple(map(str, df.iloc[0].tolist())),
+            tuple(map(str, df.iloc[-1].tolist())))
+
+
 def _fetch_paged(fn, page_size: int = 5000, max_pages: int = 200,
                  max_offset: int | None = None) -> pd.DataFrame | None:
     """调用 tushare 接口并自动 offset 分页取全量。
@@ -1092,6 +1111,7 @@ def _fetch_paged(fn, page_size: int = 5000, max_pages: int = 200,
     if df is None or len(df) < page_size:
         return df
     parts = [df]
+    prev_fp = _page_fingerprint(df)
     offset = len(df)
     for _ in range(max_pages - 1):
         if max_offset is not None and offset > max_offset:
@@ -1101,6 +1121,15 @@ def _fetch_paged(fn, page_size: int = 5000, max_pages: int = 200,
         nxt = fn(offset=offset, limit=page_size)
         if nxt is None or len(nxt) == 0:
             break
+        fp = _page_fingerprint(nxt)
+        if fp == prev_fp:
+            # 翻页护栏 (2026-11-21 opt_basic 教训): offset 变了但返回同一批行,
+            # 说明分页参数被调用方吞掉。继续翻只会重复烧池额度。
+            raise PaginationStalled(
+                f"翻页无进展: offset={offset} 返回的行与上一页完全相同 "
+                f"({len(nxt)} 行, 已收集 {sum(len(p) for p in parts)} 行) — "
+                f"分页参数多半没传到底层请求, 检查调用方 lambda 是否透传 offset/limit")
+        prev_fp = fp
         parts.append(nxt)
         if len(nxt) < page_size:
             break
@@ -1110,4 +1139,9 @@ def _fetch_paged(fn, page_size: int = 5000, max_pages: int = 200,
                 f"offset cap {max_offset} reached; last page full "
                 f"(collected {sum(len(p) for p in parts)} rows)")
         time.sleep(0.05)
+    else:
+        # for 未 break: 跑满 max_pages 仍是满页。不许静默返回半份数据。
+        raise PaginationStalled(
+            f"翻页达到 max_pages={max_pages} 仍未见不满页 "
+            f"(已收集 {sum(len(p) for p in parts)} 行) — 检查 page_size 与端点上限")
     return pd.concat(parts, ignore_index=True)
