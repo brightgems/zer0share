@@ -179,6 +179,16 @@ def _fetch_paged(pro, api_name: str, params: dict, *, paginate=None,
     return pd.concat(parts, ignore_index=True), None
 
 
+# cadence 表 (weekly/monthly) 的上游发布宽限窗口 (天) — 2026-11-21 实测:
+# weekly 只在周五有分区, 而周五 16:00-17:08 那轮上游尚未发布当天数据
+# (`weekly 20261114~20261120 需补 1/1 天` -> `接口全部返回空`), 同一周五的
+# 数据要到次日下午直取 pro.weekly(trade_date='20261120') 才有 5651 行。
+# monthly 同理 (月末当晚不一定出)。宽限内零产出属**预期形态**, 不该判失败:
+# 否则 sync_zer0share.sh 每周五 exit 1, 把"还没发布"报成"同步坏了"。
+# 宽限内不累 streak、不发告警、不计入 failed; 越过宽限仍零产出才按故障处理。
+CADENCE_PUBLISH_GRACE_DAYS = 3
+
+
 def _call_with_retry(fn: Callable, retries: int = 2, backoff: float = 3.0):
     """带重试的单次调用。返回 (result, err) — err 让上层区分「数据未就绪」
     与「凭证/网络故障」: 前者正常等待, 后者要告警。"""
@@ -727,6 +737,8 @@ class BatchSyncJob(SyncJob):
         # 零进度判据的锚点 (2026-11-15): 取数前后游标若原地未动 + 整轮无产出,
         # 说明这一轮一个字都没推进 (shibor 就这样静默停更 9 个交易日)。
         cursor_before_early = rt.meta.get_last_date(self.spec.name)
+        # 本轮实际待补的日期 (仅 kind=date 会填), 供"cadence 发布延迟"判据用
+        pending: list[str] = []
 
         if self.kind == "date":
             days = self._cadence_days(start, end, rt)
@@ -757,6 +769,7 @@ class BatchSyncJob(SyncJob):
             if not todo:
                 logger.info(f"{self.spec.name}: {start}~{end} 分区已齐全 ({len(days)} 天)")
                 return
+            pending = list(todo)
             logger.info(f"{self.spec.name}: {start}~{end} 需补 {len(todo)}/{len(days)} 天")
             df, err = self._fetch_dates(todo, rt=rt)
         elif self.kind in ("stock", "full_stock"):
@@ -795,6 +808,16 @@ class BatchSyncJob(SyncJob):
             df, err = self._fetch_quarters(qs)
 
         if df is None or (hasattr(df, "__len__") and len(df) == 0):
+            if self._awaiting_upstream_publish(pending, end):
+                # 宽限窗口内零产出 = 上游还没发布 (weekly/monthly 的周五、月末)。
+                # 放在 WARNING/notifier 之前: 既有 cadence 节奏, 不该每周期推一条假告警。
+                logger.info(
+                    f"{self.spec.name}: 待补 {pending[-1]} 尚未发布 "
+                    f"(今日 {end}, 宽限 {CADENCE_PUBLISH_GRACE_DAYS} 天内) — "
+                    f"不计失败, 下轮重试"
+                )
+                rt.meta.clear_zero_progress(self.spec.name)
+                return
             msg = f"{self.spec.name} 无新数据: {err}"
             logger.warning(msg)
             rt.notifier.send(msg)
@@ -884,6 +907,17 @@ class BatchSyncJob(SyncJob):
             except Exception:
                 pass
         return _bday_range(start, end)
+
+    def _awaiting_upstream_publish(self, pending: list[str], end: str) -> bool:
+        """cadence 表的零产出是否只是"上游还没发布" (而非故障)。
+
+        判据: 有 cadence、有待补日期, 且**最早的**待补日期距今不超过
+        CADENCE_PUBLISH_GRACE_DAYS 天。取最早而非最晚, 是为了不掩盖真正
+        卡住的旧缺口 —— 只补本周五/本月末时才允许按"未发布"放行。
+        """
+        if not self.cadence or not pending:
+            return False
+        return dateutil.add_days(min(pending), CADENCE_PUBLISH_GRACE_DAYS) >= end
 
     def _cadence_days(self, start: str, end: str, rt: SyncRuntime) -> list[str]:
         """本表实际有数据的日期清单: 有 cadence 就收敛成周末/月末。

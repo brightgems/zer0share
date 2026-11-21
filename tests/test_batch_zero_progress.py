@@ -16,7 +16,7 @@ import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from zer0share.catalog import SHIBOR_SPEC
+from zer0share.catalog import SHIBOR_SPEC, WEEKLY_SPEC
 from zer0share.storage import DailyPartitionStore, MetaStore
 from zer0share.sync import SyncRuntime
 from zer0share.sync._batch import BatchSyncJob
@@ -77,4 +77,46 @@ def test_batch_progress_clears_streak(tmp_path):
     pro_df = pd.DataFrame({"date": ["20240102", "20240103"], "on": [1.5, 1.6]})
     _job(tmp_path, rt, side_effect=lambda **kw: pro_df).run(rt)
     assert meta.query_zero_progress("shibor") == 0, "有产出必须清零 streak"
+    meta.close()
+
+
+# ---------------------------------------------------------------- cadence 发布延迟
+# 2026-11-21: weekly 只在周五有分区, 上游周五当晚不一定发布 (实测 11-20 17:08
+# 取空, 次日下午直取 5651 行)。宽限窗口内零产出不该判失败 —— 否则
+# sync_zer0share.sh 每周五 exit 1, 把"还没发布"报成"同步坏了"。
+
+
+def _weekly_job(tmp_path, rt):
+    store = DailyPartitionStore(tmp_path / "weekly")
+    pro = MagicMock()
+    pro.weekly.return_value = pd.DataFrame()      # 上游未发布 -> 干净返空
+    return BatchSyncJob(table_name="weekly", spec=WEEKLY_SPEC, pro=pro,
+                        store=store, kind="date", api_name="weekly",
+                        date_col="trade_date", cadence="week")
+
+
+def test_cadence_zero_progress_within_grace_is_not_failure(tmp_path):
+    """周五当晚零产出 (宽限 3 天内) -> 不累 streak、游标不动、不抛异常。"""
+    days = ["20261119", "20261120", "20261123"]   # 周五 + 下周一 (今日)
+    rt, meta = _runtime(tmp_path, days)
+    meta.update_last_date("weekly", "20261113")
+
+    _weekly_job(tmp_path, rt).run(rt)             # 不应抛异常
+
+    assert meta.query_zero_progress("weekly") == 0, "宽限内不许累 streak"
+    assert rt.notifier.send.call_count == 0, "预期形态不该推告警"
+    assert meta.get_last_date("weekly") == "20261113", "未落盘时游标不能动"
+    meta.close()
+
+
+def test_cadence_zero_progress_past_grace_is_failure(tmp_path):
+    """越过宽限 (周五 + 4 天) 仍零产出 -> 回到故障判据, streak 递增。"""
+    days = ["20261119", "20261120", "20261124", "20261125", "20261126"]
+    rt, meta = _runtime(tmp_path, days)
+    meta.update_last_date("weekly", "20261113")
+
+    _weekly_job(tmp_path, rt).run(rt)
+
+    assert meta.query_zero_progress("weekly") == 1, "越过宽限必须按故障计数"
+    assert meta.get_last_date("weekly") == "20261113"
     meta.close()
