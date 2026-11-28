@@ -150,6 +150,9 @@ SYNC_TABLES = [
 )
 @click.option("--tables", "tables_csv", default="",
               help="逗号分隔表名, 与 --table 等价 (两者取并集)")
+@click.option("--exclude", "exclude_csv", default="",
+              help="逗号分隔表名, 在 --all/--topic 展开后剔除。用于把低配额表 "
+                   "(快照族) 挪出 16:00 高峰窗口, 由错峰 cron 单独跑")
 @click.option("--topic", default="",
               help=f"按主题同步, 逗号分隔; all=全部主题。可选: {','.join(SP.ALL_TOPICS)}。"
                    "与 --table 同时给出时取并集")
@@ -177,6 +180,7 @@ SYNC_TABLES = [
 def sync(
     tables: tuple[str, ...],
     tables_csv: str,
+    exclude_csv: str,
     topic: str,
     sync_all: bool,
     sync_stock: bool,
@@ -274,6 +278,31 @@ def sync(
         name = SP.normalize_table(t)
         if name not in canonical:
             canonical.append(name)
+
+    # --exclude: 在展开 (含 --all/--topic/旧开关) 与归一之后剔除。
+    # 动机: 快照族 (basic/industry/ci_member/fut_basic/opt_basic) 的上游端点
+    # 池配额低, 16:00 高峰夜夜 pool_exhausted (2026-11 连续实测), 由错峰
+    # cron 单独跑。剔除的表若被 --table 显式点名, 视同冲突报错 —— 静默吞掉
+    # 用户显式意图比报错更糟。
+    excluded = {SP.normalize_table(x.strip())
+                for x in exclude_csv.split(",") if x.strip()}
+    bad_excl = sorted(excluded - set(SP.PLANS))
+    if bad_excl:
+        raise click.UsageError(f"--exclude 含未知表: {','.join(bad_excl)}")
+    if excluded:
+        named = {SP.normalize_table(x.strip())
+                 for t in tables for x in t.split(",") if x.strip()}
+        named |= {SP.normalize_table(x.strip())
+                  for x in tables_csv.split(",") if x.strip()}
+        clash = sorted(excluded & named)
+        if clash:
+            raise click.UsageError(
+                f"--exclude 与显式点名的表冲突: {','.join(clash)} — "
+                "显式要这张表就别 exclude 它")
+        dropped = [t for t in canonical if t in excluded]
+        canonical = [t for t in canonical if t not in excluded]
+        if dropped:
+            click.echo(f"--exclude 剔除: {','.join(dropped)}")
 
     unknown = [t for t in canonical if t not in SP.PLANS]
     removed = [t for t in unknown if t in SP.REMOVED_TABLES]
