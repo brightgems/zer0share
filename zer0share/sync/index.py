@@ -13,7 +13,8 @@ from zer0share.sync import SyncRuntime
 from zer0share.sync._jobs import CalendarDateSyncJob, SyncJob
 from zer0share.sync._jobs import _RETRY_DELAYS
 
-INDEX_CODES = ["399300.SZ", "000905.SH", "000852.SH"]
+# 000300.SH: t237 MFE 正式口径需要沪深300历史成分权重 (2012起, tushare index_weight)。
+INDEX_CODES = ["000300.SH", "399300.SZ", "000905.SH", "000852.SH"]
 
 
 def _chunk_range(start: str, end: str, *, years: int = 3) -> list[tuple[str, str]]:
