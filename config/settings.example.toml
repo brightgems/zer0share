@@ -66,25 +66,6 @@ webhook_url = "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=YOUR_KEY"
 enabled = false
 webhook_url = "https://open.feishu.cn/open-apis/bot/v2/hook/YOUR_KEY"
 
-[ricequant]
-enabled = false
-username = ""
-password = ""
-license_key = ""
-
-[ricequant.stock_minute]
-request_sleep_seconds = 0.2
-batch_size = 1000
-adjust_type = "none"
-skip_suspended = true
-
-[ricequant.etf_minute]
-enabled = false
-request_sleep_seconds = 0.2
-batch_size = 500
-adjust_type = "none"
-skip_suspended = true
-
 [quality]
 enabled = false
 mode = "daily"

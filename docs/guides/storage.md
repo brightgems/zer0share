@@ -78,7 +78,6 @@ data/
 ├── options/                            # 期权数据
 │   ├── opt_basic/data.parquet          # 全量，每次覆盖
 │   └── opt_daily/date=YYYYMMDD/data.parquet
-├── ricequant/                          # RiceQuant 分钟线（可选数据源）
 │   ├── basic/data.parquet
 │   ├── stock_minute/date=YYYYMMDD/data.parquet
 │   ├── etf_basic/data.parquet

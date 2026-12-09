@@ -5,23 +5,6 @@ import tomllib
 
 
 @dataclass(frozen=True)
-class RiceQuantStockMinuteConfig:
-    request_sleep_seconds: float
-    batch_size: int
-    adjust_type: str
-    skip_suspended: bool
-
-
-@dataclass(frozen=True)
-class RiceQuantETFMinuteConfig:
-    enabled: bool
-    request_sleep_seconds: float
-    batch_size: int
-    adjust_type: str
-    skip_suspended: bool
-
-
-@dataclass(frozen=True)
 class WeComNotifierConfig:
     enabled: bool
     webhook_url: str
@@ -40,16 +23,6 @@ class NotifierConfig:
     feishu: FeishuNotifierConfig
     # 成功消息每天汇总一次推送的时间（HH:MM）；空字符串表示每次成功都立即推送
     digest_time: str = "18:10"
-
-
-@dataclass(frozen=True)
-class RiceQuantConfig:
-    enabled: bool
-    username: str
-    password: str
-    license_key: str
-    stock_minute: RiceQuantStockMinuteConfig
-    etf_minute: RiceQuantETFMinuteConfig
 
 
 @dataclass(frozen=True)
@@ -81,7 +54,6 @@ class Config:
     wecom_webhook_url: str
     notifier_enabled: bool
     notifier: NotifierConfig
-    ricequant: RiceQuantConfig
     quality: QualityConfig
     news: NewsConfig
 
@@ -93,48 +65,6 @@ def _parse_news(raw: dict) -> NewsConfig:
         http_url=str(raw_news.get("http_url", "http://api.tushare.pro")),
         request_sleep_seconds=float(raw_news.get("request_sleep_seconds", 0.5)),
         with_content=bool(raw_news.get("with_content", False)),
-    )
-
-
-def _parse_ricequant(raw: dict) -> RiceQuantConfig:
-    raw_rq = raw.get("ricequant", {})
-    raw_stock_minute = raw_rq.get("stock_minute", {})
-    adjust_type = raw_stock_minute.get("adjust_type", "none")
-    if adjust_type != "none":
-        raise ValueError("ricequant.stock_minute.adjust_type currently only supports 'none'")
-
-    raw_etf_minute = raw_rq.get("etf_minute", {})
-    etf_adjust_type = raw_etf_minute.get("adjust_type", "none")
-    if etf_adjust_type != "none":
-        raise ValueError("ricequant.etf_minute.adjust_type currently only supports 'none'")
-
-    enabled = bool(raw_rq.get("enabled", False))
-    username = str(raw_rq.get("username", ""))
-    password = str(raw_rq.get("password", ""))
-    license_key = str(raw_rq.get("license_key", ""))
-    has_user_password = bool(username or password)
-    if enabled and license_key and has_user_password:
-        raise ValueError("ricequant credentials must use either license_key or username/password, not both")
-    if enabled and license_key == "" and not (username and password):
-        raise ValueError("ricequant credentials require license_key or both username and password")
-    return RiceQuantConfig(
-        enabled=enabled,
-        username=username,
-        password=password,
-        license_key=license_key,
-        stock_minute=RiceQuantStockMinuteConfig(
-            request_sleep_seconds=float(raw_stock_minute.get("request_sleep_seconds", 0.2)),
-            batch_size=int(raw_stock_minute.get("batch_size", 1000)),
-            adjust_type=adjust_type,
-            skip_suspended=bool(raw_stock_minute.get("skip_suspended", True)),
-        ),
-        etf_minute=RiceQuantETFMinuteConfig(
-            enabled=bool(raw_etf_minute.get("enabled", False)),
-            request_sleep_seconds=float(raw_etf_minute.get("request_sleep_seconds", 0.2)),
-            batch_size=int(raw_etf_minute.get("batch_size", 500)),
-            adjust_type=etf_adjust_type,
-            skip_suspended=bool(raw_etf_minute.get("skip_suspended", True)),
-        ),
     )
 
 
@@ -227,7 +157,6 @@ def load_config(path: Path = Path("config/settings.toml")) -> Config:
             wecom_webhook_url=wecom_webhook_url,
             notifier_enabled=notifier_enabled,
             notifier=notifier,
-            ricequant=_parse_ricequant(raw),
             quality=_parse_quality(raw.get("quality")),
             news=_parse_news(raw),
         )

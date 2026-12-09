@@ -131,12 +131,12 @@ def test_tables_not_due_yet_are_not_reported_missing():
 
 
 def test_running_table_is_reported_as_running(clock):
-    digest, inner = make_digest(clock, schedule={"ricequant_stock_minute": "16:30"})
+    digest, inner = make_digest(clock, schedule={"fund_adj": "16:30"})
 
     def job():
         digest.flush()
 
-    digest.run_table("ricequant_stock_minute", job)
+    digest.run_table("fund_adj", job)
 
     msg = inner.send.call_args_list[0][0][0]
     assert "运行中 1" in msg

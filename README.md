@@ -27,7 +27,6 @@ A 股、ETF、期货、期权数据本地化管道：基于 [Tushare Pro](https:
 - **A 股数据**：交易日历、基础信息、日线、复权因子、每日指标、ST、停复牌、涨跌停、股东增减持、指数成分、申万/中信行业、申万行业指数日线
 - **ETF 数据**：ETF 基础信息、日线行情、复权因子、份额规模、持仓组合
 - **期货 & 期权数据**：期货合约、日线、持仓排名、仓单、结算、主连映射；期权合约与日线行情
-- **分钟线（可选）**：接入 RiceQuant 数据源同步股票 / ETF 分钟线
 - **新闻（可选）**：`major_news` 长篇通讯、`news` 快讯，存入 SQLite（去重、断点续跑、标题中文全文检索），可用单独的 Tushare 账号
 - **本地优先存储**：Parquet 分区文件 + DuckDB 元数据，无需数据库服务
 - **Tushare-like 查询**：本地 `pro_api()` 直接返回 DataFrame，不消耗 Tushare 积分
@@ -153,7 +152,7 @@ docker exec zer0share-scheduler python main.py status   # 在生产容器里执�
 
 ## 数据覆盖（63 张表）
 
-`sync` 覆盖 Tushare 全部 63 张表，按业务域分 12 组。RiceQuant 分钟线 4 张为可选数据源，默认不启用。
+`sync` 覆盖 Tushare 全部 63 张表，按业务域分 12 组。（原 RiceQuant 分钟线 4 张已随数据源下线摘除，2026-12-09。）
 
 | 分组 | 张数 | 表 |
 |------|-----|-----|
@@ -225,7 +224,6 @@ opt_bar = pro.opt_daily(ts_code="10004462.SH", start_date="20240101", end_date="
 | `sync --all` | 同步全部 63 张表 |
 | `sync --dry-run` | 只看计划，不联网、不写盘 |
 | `sync --stock` / `--etf` / `--futures` / `--options` | 旧版专题开关，等价对应 `--topic` |
-| `sync --ricequant` | 同步 RiceQuant 分钟线（可选，需 RiceQuant 账号） |
 | `news sync --api major_news\|news --start-date <YYYYMMDD> [--src ...]` | 同步新闻到 `data/news/news.db`（原始返回归档在 `data/news/raw/`），已完成的日期自动跳过 |
 | `build-universe [--date / --start-date / --end-date]` | 构建股票池（详见[股票池文档](docs/guides/universe.md)） |
 | `status` | 查看各表最后同步时间 |
@@ -243,7 +241,7 @@ zer0share/
 │   ├── api.py        # 本地 Tushare-like 查询 API
 │   ├── catalog.py    # 本地表结构、路径和查询规格（63 张表的唯一权威）
 │   ├── cli.py        # Click CLI 实现
-│   ├── sources/      # 数据源封装（Tushare、RiceQuant）
+│   ├── sources/      # 数据源封装（Tushare）
 │   ├── pipeline.py   # 同步任务编排（SyncJob 注册表）
 │   ├── sync/         # 各专题同步任务
 │   │   ├── _jobs.py      # SyncJob / DailySyncJob / SnapshotSyncJob 基类
@@ -276,7 +274,6 @@ zer0share/
 - [股票池构建](docs/guides/universe.md)：6 个股票池的定义和过滤规则
 - [数据存储结构](docs/guides/storage.md)：Parquet 分区布局和 DuckDB 元数据
 - [examples/README.md](examples/README.md)：示例脚本清单和默认参数
-- [RiceQuant 分钟线](docs/guides/ricequant.md)：可选分钟线数据源的配置、同步和查询
 - [开发笔记](docs/dev/devlog.md)：记录设计过程和踩坑的系列文章目录
 
 ## 开发

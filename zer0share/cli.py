@@ -18,7 +18,7 @@ from zer0share.sync_runner import (
 )
 from zer0share.quality.runner import QualityRunner
 from zer0share.quality.targets import select_targets
-from zer0share.sources import DataSources, RiceQuantFetcher, TushareFetcher
+from zer0share.sources import DataSources, TushareFetcher
 from zer0share.storage import MetaStore
 from zer0share import sync_plan as SP
 from zer0share.universe import build_universes, build_universes_range
@@ -58,17 +58,7 @@ def _make_pipeline(config_path: str = "config/settings.toml") -> Pipeline:
     cfg = load_config(Path(config_path))
     init_logger(cfg.log_path)
     sources = DataSources(
-        tushare=TushareFetcher(cfg.tushare_token, cfg.tushare_http_url),
-        ricequant=(
-            RiceQuantFetcher(
-                username=cfg.ricequant.username,
-                password=cfg.ricequant.password,
-                license_key=cfg.ricequant.license_key,
-            )
-            if cfg.ricequant.enabled
-            else None
-        ),
-    )
+        tushare=TushareFetcher(cfg.tushare_token, cfg.tushare_http_url),    )
     notifier = build_notifier(cfg.notifier)
     return Pipeline(cfg, sources, notifier)
 
@@ -125,19 +115,11 @@ STOCK_TABLES = [
     "ci_member",
 ]
 
-RICEQUANT_TABLES = [
-    "ricequant_basic",
-    "ricequant_stock_minute",
-    "ricequant_etf_basic",
-    "ricequant_etf_minute",
-]
-
 SYNC_TABLES = [
     *STOCK_TABLES,
     *FUTURES_TABLES,
     *OPTIONS_TABLES,
     *ETF_TABLES,
-    *RICEQUANT_TABLES,
 ]
 
 
@@ -165,8 +147,6 @@ SYNC_TABLES = [
               help="[兼容] 期权主题 (= --topic options)")
 @click.option("--etf", "sync_etf", is_flag=True, default=False,
               help="[兼容] ETF 主题 (= --topic etf)")
-@click.option("--ricequant", "sync_ricequant", is_flag=True, default=False,
-              help="[兼容] RiceQuant 主题 (= --topic ricequant)")
 @click.option("--start-date", default=None, callback=_validate_date)
 @click.option("--end-date", default=None, callback=_validate_date)
 @click.option("--end", "end_alias", default=None, callback=_validate_date,
@@ -187,7 +167,6 @@ def sync(
     sync_futures: bool,
     sync_options: bool,
     sync_etf: bool,
-    sync_ricequant: bool,
     start_date: str | None,
     end_date: str | None,
     end_alias: str | None,
@@ -232,7 +211,6 @@ def sync(
         "futures": sync_futures,
         "options": sync_options,
         "etf": sync_etf,
-        "ricequant": sync_ricequant,
     }
     topics: list[str] = []
     for t in topic.split(","):
@@ -262,7 +240,7 @@ def sync(
     if not wanted:
         raise click.UsageError(
             "需要指定 --table/--tables/--topic/--all "
-            "(或 --stock/--futures/--options/--etf/--ricequant)"
+            "(或 --stock/--futures/--options/--etf)"
         )
 
     # 用户显式点名了表 → strict。批量展开 (--all/--topic/--stock...) → 非

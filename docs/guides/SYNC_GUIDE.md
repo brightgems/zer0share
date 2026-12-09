@@ -65,7 +65,7 @@ zer0share sync --include-missing                  # 也回补本地从未建成�
 ```
 
 `--table` 与 `--topic` 同时给出时取并集。旧的主题开关
-`--stock/--futures/--options/--etf/--ricequant` 保留原表清单语义不变。
+`--stock/--futures/--options/--etf` 保留原表清单语义不变。
 `--start-date`/`--end-date` 只对按日分区的表有效，快照表（basic/etf_basic 等）
 给了会直接报错。
 
@@ -137,18 +137,6 @@ uv run python main.py sync --table fut_weekly_detail  # 期货交易所周度明
 uv run python main.py sync --table opt_basic          # 期权合约基础信息
 uv run python main.py sync --table opt_daily          # 期权日线行情
 ```
-
-### RiceQuant 分钟线（可选，需 RiceQuant 账号）
-
-```bash
-uv run python main.py sync --ricequant                          # 按顺序同步全部 RiceQuant 表
-uv run python main.py sync --table ricequant_basic              # 合约基础信息
-uv run python main.py sync --table ricequant_stock_minute       # 股票分钟线
-uv run python main.py sync --table ricequant_etf_basic          # ETF 基础信息
-uv run python main.py sync --table ricequant_etf_minute         # ETF 分钟线
-```
-
-需要在 `config/settings.toml` 的 `[ricequant]` 里配置 license key 或用户名/密码，详见 [RiceQuant 分钟线文档](ricequant.md)。
 
 ### 新闻（可选，需单独开通新闻权限）
 

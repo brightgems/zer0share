@@ -38,7 +38,7 @@ def main(start: str, end: str) -> None:
     meta = MetaStore(cfg.db_path)
     rt = SyncRuntime(calendar=TradingCalendar(meta), notifier=_PrintNotifier(), meta=meta)
     src = DataSources(
-        tushare=TushareFetcher(cfg.tushare_token, cfg.tushare_http_url), ricequant=None
+        tushare=TushareFetcher(cfg.tushare_token, cfg.tushare_http_url)
     )
     idxmod.INDEX_CODES = ["000300.SH"]
     job = next(j for j in idxmod.build_jobs(cfg, src.tushare) if j.table_name == "index_weight")

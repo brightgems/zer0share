@@ -74,9 +74,6 @@ JOB_TABLES: frozenset[str] = frozenset({
     # ETF
     "etf_basic", "etf_index", "fund_daily", "fund_adj",
     "etf_share_size",
-    # RiceQuant
-    "ricequant_basic", "ricequant_stock_minute",
-    "ricequant_etf_basic", "ricequant_etf_minute",
     # 期货
     "fut_basic", "fut_daily", "fut_holding", "fut_wsr", "fut_settle",
     "fut_mapping", "ft_limit", "fut_weekly", "fut_monthly",
@@ -86,7 +83,7 @@ JOB_TABLES: frozenset[str] = frozenset({
 })
 
 # ------------------------------------------------------------------ 主题分组
-# 统一后的主题。旧的 --stock/--futures/--options/--etf/--ricequant 保留为别名。
+# 统一后的主题。旧的 --stock/--futures/--options/--etf 保留为别名。
 TOPICS: dict[str, tuple[str, ...]] = {
     "quote": (
         "daily_kline", "weekly", "monthly", "adj_factor", "daily_basic",
@@ -124,10 +121,6 @@ TOPICS: dict[str, tuple[str, ...]] = {
         "etf_basic", "etf_index", "fund_daily", "fund_adj",
         "etf_share_size",
     ),
-    "ricequant": (
-        "ricequant_basic", "ricequant_stock_minute",
-        "ricequant_etf_basic", "ricequant_etf_minute",
-    ),
     "basic": ("basic", "trade_cal"),
 }
 
@@ -137,7 +130,6 @@ LEGACY_TOPIC_ALIASES: dict[str, str] = {
     "futures": "futures",
     "options": "options",
     "etf": "etf",
-    "ricequant": "ricequant",
 }
 
 # 旧主题开关 (--stock/--futures/...) 各自对应的表清单。
@@ -162,10 +154,6 @@ LEGACY_FLAG_TABLES: dict[str, tuple[str, ...]] = {
         "fund_daily", "fund_adj", "etf_share_size",
         "etf_basic", "etf_index",
     ),
-    "ricequant": (
-        "ricequant_basic", "ricequant_stock_minute",
-        "ricequant_etf_basic", "ricequant_etf_minute",
-    ),
 }
 
 ALL_TOPICS: tuple[str, ...] = tuple(TOPICS)
@@ -180,6 +168,10 @@ REMOVED_TABLES: dict[str, str] = {
     "etf_sh_cons": (
         "上游 offset 分页已死, 本仓零消费方, 2026-11-15 摘除 (t188)"
     ),
+    "ricequant_basic": "米筐接口下线, 2026-12-09 摘除 (t258c)",
+    "ricequant_stock_minute": "米筐接口下线, 2026-12-09 摘除 (t258c)",
+    "ricequant_etf_basic": "米筐接口下线, 2026-12-09 摘除 (t258c)",
+    "ricequant_etf_minute": "米筐接口下线, 2026-12-09 摘除 (t258c)",
 }
 
 

@@ -48,7 +48,7 @@ def test_feishu_builds_interactive_card_like_zer0factor():
     n = FeishuNotifier("https://open.feishu.cn/open-apis/bot/v2/hook/fake", app="zer0share")
 
     card = n._build_card(
-        title="[zer0share] `ricequant_history` 完成",
+        title="[zer0share] `fund_adj` 完成",
         color="green",
         fields=[("行数", "22,475,520"), ("耗时", "257.4s")],
     )
@@ -56,7 +56,7 @@ def test_feishu_builds_interactive_card_like_zer0factor():
     assert card["msg_type"] == "interactive"
     assert card["card"]["config"]["wide_screen_mode"] is True
     assert card["card"]["header"]["template"] == "green"
-    assert card["card"]["header"]["title"]["content"] == "[zer0share] `ricequant_history` 完成"
+    assert card["card"]["header"]["title"]["content"] == "[zer0share] `fund_adj` 完成"
     fields = card["card"]["elements"][0]["fields"]
     assert fields[0]["is_short"] is True
     assert fields[0]["text"]["tag"] == "lark_md"
@@ -103,10 +103,10 @@ def test_composite_notifier_fans_out():
     second = MagicMock()
     n = CompositeNotifier([first, second])
 
-    n.notify_progress("ricequant_history", 3, 12)
+    n.notify_progress("fund_adj", 3, 12)
 
-    first.notify_progress.assert_called_once_with("ricequant_history", 3, 12)
-    second.notify_progress.assert_called_once_with("ricequant_history", 3, 12)
+    first.notify_progress.assert_called_once_with("fund_adj", 3, 12)
+    second.notify_progress.assert_called_once_with("fund_adj", 3, 12)
 
 
 def test_build_notifier_returns_null_when_disabled():

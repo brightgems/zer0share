@@ -14,7 +14,7 @@ from zer0share.quality.models import QualityRunOptions
 from zer0share.quality.reporter import QualityReporter, format_summary
 from zer0share.quality.runner import QualityRunner
 from zer0share.quality.targets import QUALITY_TARGETS
-from zer0share.sources import DataSources, RiceQuantFetcher, TushareFetcher
+from zer0share.sources import DataSources, TushareFetcher
 
 
 def _quality_tables_for_sync(table_name: str, markets: list[str]) -> tuple[str, ...]:
@@ -60,17 +60,7 @@ def start_scheduler(config_path: str = "config/settings.toml") -> None:
     init_logger(cfg.log_path)
 
     sources = DataSources(
-        tushare=TushareFetcher(cfg.tushare_token, cfg.tushare_http_url),
-        ricequant=(
-            RiceQuantFetcher(
-                username=cfg.ricequant.username,
-                password=cfg.ricequant.password,
-                license_key=cfg.ricequant.license_key,
-            )
-            if cfg.ricequant.enabled
-            else None
-        ),
-    )
+        tushare=TushareFetcher(cfg.tushare_token, cfg.tushare_http_url),    )
     notifier = build_notifier(cfg.notifier)
     digest_time = cfg.notifier.digest_time if cfg.notifier.enabled else ""
     digest = (

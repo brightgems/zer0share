@@ -23,9 +23,9 @@ TABLE_RETRY_DELAYS = (60, 180)
 class UnknownTable(ValueError):
     """表名在引擎 registry 中不存在。
 
-    最常见原因是 config 里对应数据源 enabled=false (如 [ricequant]),
-    build_jobs 返回空; 其次是表名拼错。CLI 层转成 UsageError, 给用户
-    可操作的提示而不是裸 traceback。
+    最常见原因是数据源已下线 (如 ricequant, t258c) 或 config 里对应数据源
+    enabled=false, build_jobs 返回空; 其次是表名拼错。CLI 层转成 UsageError,
+    给用户可操作的提示而不是裸 traceback。
     """
 
 
@@ -64,7 +64,7 @@ def run_job_tables(cfg, tables: list[str], *, start_date: str | None = None,
 
     pipeline_factory: 可选的 pipeline 工厂 (默认自建)。CLI 传入 zer0share.cli
     的 _make_pipeline, 这样测试可以 patch 该入口, 也让 job 引擎与 CLI 共用
-    同一套配置/数据源构造逻辑 ( RiceQuant 开关、notifier 等)。
+    同一套配置/数据源构造逻辑 (notifier 等)。
 
     registry: dry-run 前置校验用的轻量 registry (见 _lightweight_registry)。
     调用方有现成的可直接传入, 避免逐表调用时重复构建 —— registry 构建会
@@ -83,8 +83,8 @@ def run_job_tables(cfg, tables: list[str], *, start_date: str | None = None,
         # 与真实执行保持同一套前置校验, 否则 --dry-run 会漏掉错误, 用户到
         # 真跑时才发现:
         #   1) 快照表给日期区间必须报错;
-        #   2) 表名在 job registry 里必须真实存在 (例如 RiceQuant 在 config
-        #      关闭时 build_jobs 返回空, 若不校验会谎报"将执行 N 张")。
+        #   2) 表名在 job registry 里必须真实存在 (例如已摘除的 ricequant 表
+        #      不在 registry, 若不校验会谎报"将执行 N 张")。
         # 这里只读 job 的静态属性, 因此用轻量方式构造 registry —— 不开
         # MetaStore/DuckDB, 也不联网。
         reg = registry if registry is not None else _lightweight_registry(cfg)
@@ -92,8 +92,8 @@ def run_job_tables(cfg, tables: list[str], *, start_date: str | None = None,
         if missing:
             if strict:
                 raise UnknownTable(_missing_table_hint(missing, reg))
-            # 非 strict: 剔除并提示。通常是 config 中数据源 enabled=false
-            # (如 [ricequant]), --all/--topic 展开时不该为它中断整批。
+            # 非 strict: 剔除并提示。通常是数据源已下线或 config 中
+            # enabled=false, --all/--topic 展开时不该为它中断整批。
             logger.info(f"⏭ 跳过未注册表 {missing}: "
                         f"{_missing_table_hint(missing, reg)}")
             tables = [t for t in tables if t in reg]
@@ -114,21 +114,11 @@ def run_job_tables(cfg, tables: list[str], *, start_date: str | None = None,
                                          start_from_spec=start_from_spec)
 
     from zer0share.pipeline import Pipeline
-    from zer0share.sources import DataSources, RiceQuantFetcher, TushareFetcher
+    from zer0share.sources import DataSources, TushareFetcher
     from zer0share.notifier import NotifierProtocol, build_notifier
 
     sources = DataSources(
-        tushare=TushareFetcher(cfg.tushare_token, cfg.tushare_http_url),
-        ricequant=(
-            RiceQuantFetcher(
-                username=cfg.ricequant.username,
-                password=cfg.ricequant.password,
-                license_key=cfg.ricequant.license_key,
-            )
-            if cfg.ricequant.enabled
-            else None
-        ),
-    )
+        tushare=TushareFetcher(cfg.tushare_token, cfg.tushare_http_url),    )
     notifier: NotifierProtocol = build_notifier(cfg.notifier)
     with Pipeline(cfg, sources, notifier) as pipeline:
         return _run_job_tables_with(pipeline, tables,
@@ -139,17 +129,17 @@ def run_job_tables(cfg, tables: list[str], *, start_date: str | None = None,
 def _missing_table_hint(missing: list[str], registry) -> str:
     """表名不在 registry 时给出可操作提示。
 
-    最常见原因是 config 里对应的数据源 enabled=false (如 [ricequant]),
-    build_jobs 直接返回空; 其次是表名拼错。两种都要说清楚, 否则用户只看到
-    "找不到表" 不知道该改哪里。
+    最常见原因是数据源已下线 (如 ricequant, t258c) 或 config 里对应数据源
+    enabled=false, build_jobs 直接返回空; 其次是表名拼错。都要说清楚,
+    否则用户只看到 "找不到表" 不知道该改哪里。
     """
+    from zer0share.sync_plan import REMOVED_TABLES
     known = ", ".join(sorted(registry)) or "(空)"
-    if all(t.startswith("ricequant") for t in missing):
+    removed = [t for t in missing if t in REMOVED_TABLES]
+    if removed:
         return (
-            f"表 {missing} 在 job registry 中不存在: "
-            f"config [ricequant] enabled = false 时 build_jobs 返回空。"
-            f"如需同步这些表, 先在 config/settings.toml 的 [ricequant] "
-            f"填入账号并设 enabled = true。"
+            f"表 {removed} 已摘除, 不再是同步目标: "
+            + "; ".join(f"{t}: {REMOVED_TABLES[t]}" for t in removed)
         )
     return (
         f"表 {missing} 在 job registry 中不存在, 已注册的表: {known}。"
@@ -172,7 +162,6 @@ def _lightweight_registry(cfg) -> dict:
 
     src = DataSources(
         tushare=TushareFetcher(cfg.tushare_token, cfg.tushare_http_url),
-        ricequant=None,
     )
     reg: dict = {}
     for module in [calendar, stock, index, industry, futures, options, etf]:
@@ -386,7 +375,7 @@ def run_sync(cfg, tables: list[str], *, start_date: str | None = None,
     """执行统一 sync。
 
     strict=False (默认): 表清单里若有表在 job registry 中不存在 (通常是
-      config 中对应数据源 enabled=false, 如 [ricequant]), 直接剔除并提示,
+      config 中对应数据源 enabled=false), 或表已摘除 (如 ricequant), 直接剔除并提示,
       而不是报错中断 —— --all / --topic 展开的场景下, 关掉的数据源本就不该
       同步, 报错会让整条命令不可用。
     strict=True: 用户显式 --table 指定了表, 不存在就是配置/拼写问题, 必须报错。
