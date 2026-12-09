@@ -480,7 +480,8 @@ class DailySyncJob(SyncJob):
         if uncovered:
             tail = (f"\n⚠️ 未落盘 {len(uncovered)} 天 (游标停在 {frontier}): "
                     f"{uncovered[0]} ~ {uncovered[-1]}｜下轮续补")
-        rt.notifier.send(
+        # t258c 合并: 无缺口走上游 send_success(每日汇总), 有未落盘日走 send(即时告警)
+        (_notify := (rt.notifier.send if uncovered else rt.notifier.send_success))(
             f"{self.spec.name} 同步完成\n"
             f"日期：{date_range}\n"
             f"写入 {success} 天 / {total_rows} 条记录｜空 {empty}｜已存在 {skipped_existing}｜耗时 {_format_duration(elapsed)}"
@@ -630,7 +631,7 @@ class CalendarDateSyncJob(SyncJob):
             f"{days[0]} ~ {days[-1]}" if len(days) > 1
             else days[0]
         )
-        rt.notifier.send(
+        rt.notifier.send_success(
             f"{self.spec.name} 同步完成\n"
             f"日期：{date_range}\n"
             f"写入 {success} 天 / {total_rows} 条记录｜空 {empty}｜已存在 {skipped_existing}｜耗时 {_format_duration(elapsed)}"
@@ -677,7 +678,7 @@ class SnapshotSyncJob(SyncJob):
         self.store.write(df)
         rt.meta.update_last_date(self.spec.name, today)
         logger.info(f"{self.spec.name}: snapshot written ({len(df)} rows)")
-        rt.notifier.send(
+        rt.notifier.send_success(
             f"{self.spec.name} 同步完成\n"
             f"日期：{today}｜{len(df)} 行"
         )

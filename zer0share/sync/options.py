@@ -4,7 +4,7 @@ from pathlib import Path
 import pandas as pd
 from loguru import logger
 
-from zer0share.fetcher import OPTIONS_EXCHANGES
+from zer0share.sources.tushare import OPTIONS_EXCHANGES
 from zer0share.storage import DailyPartitionStore, SnapshotStore
 from zer0share.sync import SyncRuntime
 from zer0share.sync._jobs import DailySyncJob, SyncJob
@@ -51,7 +51,7 @@ class OptBasicSyncJob(SyncJob):
             self._store.write(combined)
             rt.meta.update_last_date("opt_basic", today)
             logger.info(f"opt_basic 同步完成: {len(combined)} 条")
-            rt.notifier.send(f"opt_basic 同步完成\n日期：{today}｜{len(combined)} 条记录")
+            rt.notifier.send_success(f"opt_basic 同步完成\n日期：{today}｜{len(combined)} 条记录")
             draft.clear()
         except Exception as e:
             draft.save()

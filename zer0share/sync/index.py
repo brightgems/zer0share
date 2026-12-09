@@ -7,7 +7,7 @@ from loguru import logger
 
 import zer0share.dateutil as dateutil
 from zer0share.catalog import IDX_ANNS_SPEC, INDEX_DAILY_SPEC, INDEX_WEIGHT_SPEC
-from zer0share.fetcher import INDEX_DAILY_CODES
+from zer0share.sources.tushare import INDEX_DAILY_CODES
 from zer0share.storage import DailyPartitionStore, IndexWeightStore
 from zer0share.sync import SyncRuntime
 from zer0share.sync._jobs import CalendarDateSyncJob, SyncJob
@@ -152,7 +152,10 @@ class IndexWeightSyncJob(SyncJob):
             f"写入 {success} 天｜空窗口 {empty_months}｜已存在 {skipped_existing}"
         )
         logger.info(msg)
-        rt.notifier.send(msg)
+        if failures:
+            rt.notifier.send(msg)  # 有失败: 即时告警
+        else:
+            rt.notifier.send_success(msg)
         if failures:
             # 全部指数跑完后统一抛: 让 run_sync/cron 看到失败, 但不阻断其它指数。
             raise RuntimeError(
@@ -263,7 +266,7 @@ class IndexDailySyncJob(SyncJob):
                 )
             msg = "index_daily 无数据，跳过"
             logger.info(msg)
-            rt.notifier.send(msg)
+            rt.notifier.send_success(msg)
             return
 
         combined = pd.concat(all_frames, ignore_index=True)
@@ -296,7 +299,7 @@ class IndexDailySyncJob(SyncJob):
             f"写入 {success} 天 / {total_rows} 条记录｜已存在 {skipped_existing}"
         )
         logger.info(msg)
-        rt.notifier.send(msg)
+        rt.notifier.send_success(msg)
 
 
 def build_jobs(cfg, fetcher) -> list[SyncJob]:

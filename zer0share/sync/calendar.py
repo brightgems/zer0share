@@ -68,10 +68,11 @@ class TradeCalSyncJob(SyncJob):
             rt.meta.update_last_date("trade_cal", min(max_dates))
         latest = min(max_dates) if max_dates else end
         logger.info("trade_cal 全部同步完成" + (f" (失败交易所 {failed})" if failed else ""))
-        rt.notifier.send(
-            f"trade_cal 同步完成\n已覆盖至：{latest}"
-            + (f"\n失败交易所：{', '.join(failed)}" if failed else "")
-        )
+        _msg = f"trade_cal 同步完成\n已覆盖至：{latest}" + (f"\n失败交易所：{', '.join(failed)}" if failed else "")
+        if failed:
+            rt.notifier.send(_msg)  # 有失败: 即时告警, 不进每日汇总
+        else:
+            rt.notifier.send_success(_msg)
         if failed:
             raise RuntimeError(f"trade_cal 部分交易所失败: {failed}")
 
