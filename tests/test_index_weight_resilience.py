@@ -62,7 +62,7 @@ def test_one_index_failure_does_not_block_others(tmp_path, monkeypatch):
 
     rt = _rt()
     job = IndexWeightSyncJob(fetch=fetch, store=IndexWeightStore(tmp_path / "iw"))
-    with pytest.raises(RuntimeError, match="部分指数失败 1/3"):
+    with pytest.raises(RuntimeError, match="部分指数失败 1/4"):  # t237: 4 指数
         job.run(rt, start_date="20261001", end_date="20261031")
 
     written = {c.args[0] for c in rt.meta.update_last_date.call_args_list}
@@ -80,6 +80,6 @@ def test_all_ok_no_raise(tmp_path, monkeypatch):
     )
     job.run(rt, start_date="20261001", end_date="20261031")
     written = {c.args[0] for c in rt.meta.update_last_date.call_args_list}
-    assert len(INDEX_CODES) == 3
+    assert len(INDEX_CODES) == 4  # t237: 本地加了 000300.SH
     for c in INDEX_CODES:
         assert _index_weight_meta_key(c) in written

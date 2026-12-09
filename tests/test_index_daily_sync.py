@@ -80,6 +80,9 @@ class _Notifier:
     def send(self, msg):
         self.msgs.append(str(msg))
 
+    def send_success(self, msg):  # t258c: 上游 notifier 新增成功消息通道
+        self.msgs.append(str(msg))
+
 
 class _RT:
     def __init__(self):
