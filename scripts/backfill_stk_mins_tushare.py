@@ -290,6 +290,11 @@ def backfill_one(pro, bucket, code: str, list_date: str, end: str,
             parts.append(df)
         if seg_failures and strict_seg:
             break
+        # 票级熔断: 失败段 ≥ 成功段且 ≥ 5 → 该票池整体不可用 (老科创/北交所), 弃票
+        n_ok = sum(1 for _ in parts)
+        if len(seg_failures) >= 5 and len(seg_failures) >= n_ok:
+            log(f"  {code}: 票级熔断 (失败段 {len(seg_failures)}), 弃票")
+            break
     if seg_failures:
         for rec in seg_failures:
             append_line(FAILED_SEG_FILE, "\t".join(rec))
