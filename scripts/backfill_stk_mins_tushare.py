@@ -149,6 +149,8 @@ def fetch_segment(pro, bucket, code: str, start: str, end: str):
                 log(f"  限流 {code} {start}~{end}: 退避 {delay}s")
                 time.sleep(delay)
                 continue
+            if "minute_data_pending" in last_err:
+                raise RuntimeError(f"minute_data_pending: {start}~{end}")
             if is_pool_exhausted(last_err):
                 # 池耗尽 (12-09 实测=科创板段级数据池, 他票他段正常):
                 # 重试无意义, 直接记段失败并继续, 不崩整票
@@ -251,6 +253,13 @@ def merge_write(code: str, new: pd.DataFrame) -> int:
 # ---------------------------------------------------------------------------
 # 主流程
 # ---------------------------------------------------------------------------
+POOL_CIRCUIT = int(os.environ.get("T258C_POOL_CIRCUIT", "15"))
+
+
+def _count_lines(path: Path) -> int:
+    return sum(1 for _ in path.open()) if path.exists() else 0
+
+
 def _recent_floor_reject(path: Path, tail: int = 20) -> bool:
     """failed_segments.txt 尾部是否出现 too_large@floor (段长已触底仍被拒=闸门收紧)。"""
     if not path.exists():
@@ -293,8 +302,13 @@ def backfill_one(pro, bucket, code: str, list_date: str, end: str,
     store = to_store(pd.concat(parts, ignore_index=True), code)
     total = merge_write(code, store)
     if seg_failures:
-        log(f"  {code}: 部分落盘 +{len(store)} 行 (失败段 {len(seg_failures)} 记 failed_segments)")
-        return False  # 不进 done, 下轮 --resume 整票重跑 (merge 幂等去重)
+        # 良性失败 (当日 pending / 池缺) 不阻塞 done: 历史部分已完整,
+        # 增量由每日 sync 补; 真网络失败才留待 --resume 整票重试
+        benign = all(r[3].startswith(("pool_exhausted", "minute_data_pending"))
+                     or "minute_data_pending" in r[3] for r in seg_failures)
+        log(f"  {code}: +{len(store)} 行 → 共 {total} 行 "
+            f"(失败段 {len(seg_failures)}{' 良性, 记 done' if benign else ' 待重试'})")
+        return benign
     log(f"  {code}: +{len(store)} 行 → 共 {total} 行")
     return True
 
@@ -304,7 +318,8 @@ def run(args) -> None:
     BY_CODE.mkdir(parents=True, exist_ok=True)
     pro = make_pro()
     bucket = TokenBucket(RATE_PER_MIN)
-    end = args.end_date or datetime.now().strftime("%Y-%m-%d")
+    # 默认 T-1: 当日分钟线端点未出 (minute_data_pending, 12-09 实测)
+    end = args.end_date or (datetime.now() - timedelta(days=1)).strftime("%Y-%m-%d")
     done = load_done() if args.resume else set()
     uni = universe(args.codes)
     if args.codes is None:
@@ -316,15 +331,31 @@ def run(args) -> None:
 
     t0 = time.time()
     ok = fail = 0
+    consec_pool = 0
     for i, item in enumerate(uni, 1):
         code, list_date = item if isinstance(item, tuple) else (item, START_MIN)
         try:
+            segs_before = _count_lines(FAILED_SEG_FILE)
             if backfill_one(pro, bucket, code, list_date, end, args.strict_seg):
                 append_line(DONE_FILE, code)
                 ok += 1
+                consec_pool = 0
             else:
                 append_line(FAILED_FILE, code)
                 fail += 1
+                # 失败段几乎全是 pool_exhausted → 池降级信号
+                segs_after = _count_lines(FAILED_SEG_FILE)
+                if segs_after > segs_before:
+                    with open(FAILED_SEG_FILE) as f:
+                        tail = f.readlines()[-max(segs_after - segs_before, 1):]
+                    pool_ratio = sum("pool_exhausted" in ln for ln in tail) / len(tail)
+                    consec_pool = consec_pool + 1 if pool_ratio > 0.8 else 0
+                else:
+                    consec_pool = 0
+                if consec_pool >= POOL_CIRCUIT:
+                    log(f"⛔ 连续 {consec_pool} 票池耗尽 → 端点池降级, 中止本轮。"
+                        f"已处理票在 done.txt, 恢复后 --resume 续跑")
+                    break
         except KeyboardInterrupt:
             log("中断; 已完成票在 done.txt, 直接 --resume 续跑")
             break
