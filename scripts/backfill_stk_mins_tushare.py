@@ -24,11 +24,13 @@
   python backfill_stk_mins_tushare.py --verify            # 只跑自检报告
 """
 import os
+import re
 import sys
 import time
 import math
 import argparse
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -47,7 +49,7 @@ FAILED_SEG_FILE = ROOT / "failed_segments.txt"
 
 BASIC = "/quantdata/zer0share/data/stock/stock_basic.parquet"
 START_MIN = "2010-01-01"          # 端点历史起点 (实测 2010-01-04 有数)
-SEG_MONTHS = 3                    # 默认段长 (月)
+SEG_MONTHS = int(os.environ.get("T258C_SEG_MONTHS", "12"))  # 默认段长 (月); 12M 实测 accepted (90d=3.5s, 365d=16.2s/段), 3M 会把票切 ~20 段 → sleep(0.5) 主导
 SEG_MIN_DAYS = 14                 # 二分下限
 RATE_PER_MIN = float(os.environ.get("T258C_RATE", "36"))   # 令牌桶/分钟
 MAX_RETRY = 3
@@ -85,15 +87,18 @@ class TokenBucket:
 # ---------------------------------------------------------------------------
 # 客户端
 # ---------------------------------------------------------------------------
-def _patch_requests_timeout(timeout: int = 90) -> None:
+def _patch_requests_timeout(timeout: int = 40) -> None:
     """tushare client 的 requests.post 无 timeout, 挂死即整批卡死 (12-09 实测)。
-    给 Session.post 注入默认超时。"""
+    给 Session.post 注入默认超时, 并强制全新连接 (不走 Session 连接池)——
+    8 线程并发共享 Session 时, keep-alive 连接复用会触发上游 `Read timed out`
+    (12-12 实测 12M 段 4 线程即现), 每发新连接后 8 线程 87 票/18.4s 无限流。"""
     import requests
     orig = requests.sessions.Session.request
 
     def patched(self, method, url, *a, _t=timeout, **kw):
         if kw.get("timeout") is None:
             kw["timeout"] = _t
+        self.headers.update({"Connection": "close"})
         return orig(self, method, url, *a, **kw)
 
     requests.sessions.Session.request = patched
@@ -126,6 +131,15 @@ def is_rate_limited(err: str) -> bool:
     return any(k in err for k in keys)
 
 
+def rate_limit_wait(err: str, attempt: int) -> int:
+    """上游 rate_limited 会自带『建议至少等待N秒』——按它退避, 别用固定 5s
+    (12-12 实测 10 线程即触发, 5s 退避立刻再撞, 60s 建议值才是真冷却)。"""
+    m = re.search(r"等待\s*(\d+)\s*秒", err)
+    if m:
+        return int(m.group(1)) + 5
+    return min(60 * (2 ** attempt), 300)
+
+
 def is_pool_exhausted(err: str) -> bool:
     # 端点上游数据池耗尽 (12-06 实测形态): 恢复时间未知, 短退避无用, 长冷却
     return "upstream_pool_exhausted" in err or "数据当前不可用" in err
@@ -145,7 +159,7 @@ def fetch_segment(pro, bucket, code: str, start: str, end: str):
             if is_too_large(last_err):
                 raise
             if is_rate_limited(last_err):
-                delay = 5 * (2 ** attempt)
+                delay = rate_limit_wait(last_err, attempt)
                 log(f"  限流 {code} {start}~{end}: 退避 {delay}s")
                 time.sleep(delay)
                 continue
@@ -332,51 +346,34 @@ def run(args) -> None:
     if args.limit:
         uni = uni[: args.limit]
     log(f"回补开始: {len(uni)} 票待处理 (done={len(done)}), 段长 {SEG_MONTHS}M, "
-        f"限速 {RATE_PER_MIN}/min, strict_seg={args.strict_seg}")
+        f"令牌桶 {RATE_PER_MIN}/min, 并发 {args.workers}, strict_seg={args.strict_seg}")
 
     t0 = time.time()
     ok = fail = 0
-    consec_pool = 0
-    for i, item in enumerate(uni, 1):
+    # 并发: 上游单发 0.2-0.4s, 8 线程实测 87 票/18.4s (17k 票/时, 无错误/无限流) vs 单线程 3.4k 票/时。
+    # 单线程下 sleep(0.5)/段 与令牌桶 (36/min) 才是真瓶颈 —— 12-11 实测 20 票/时。
+    # 并发下令牌桶变吞吐闸: 36/min ≈ 2160 票/时, 用 T258C_RATE 提额 (8 线程实测无限流)。
+    # 结果收集后由主线程串行落盘 (done.txt / parquet 非线程安全)。
+    def work(item):
         code, list_date = item if isinstance(item, tuple) else (item, START_MIN)
-        try:
-            segs_before = _count_lines(FAILED_SEG_FILE)
-            if backfill_one(pro, bucket, code, list_date, end, args.strict_seg):
+        return code, backfill_one(pro, bucket, code, list_date, end, args.strict_seg)
+
+    with ThreadPoolExecutor(max_workers=max(1, args.workers)) as pool:
+        for i, (code, good) in enumerate(pool.map(work, uni), 1):
+            if good:
                 append_line(DONE_FILE, code)
                 ok += 1
-                consec_pool = 0
             else:
                 append_line(FAILED_FILE, code)
                 fail += 1
-                # 失败段几乎全是 pool_exhausted → 池降级信号
-                segs_after = _count_lines(FAILED_SEG_FILE)
-                if segs_after > segs_before:
-                    with open(FAILED_SEG_FILE) as f:
-                        tail = f.readlines()[-max(segs_after - segs_before, 1):]
-                    pool_ratio = sum("pool_exhausted" in ln for ln in tail) / len(tail)
-                    consec_pool = consec_pool + 1 if pool_ratio > 0.8 else 0
-                else:
-                    consec_pool = 0
-                if consec_pool >= POOL_CIRCUIT:
-                    log(f"⛔ 连续 {consec_pool} 票池耗尽 → 端点池降级, 中止本轮。"
-                        f"已处理票在 done.txt, 恢复后 --resume 续跑")
-                    break
-        except KeyboardInterrupt:
-            log("中断; 已完成票在 done.txt, 直接 --resume 续跑")
-            break
-        except Exception as e:  # noqa: BLE001 — 单票失败不许崩整批 (t274b 教训)
-            log(f"  {code} 未捕获异常: {str(e)[:120]}")
-            append_line(FAILED_FILE, code)
-            fail += 1
-        # 端点闸门动态收紧检测: 最近失败段含 too_large@floor → 降档段长
-        if _recent_floor_reject(FAILED_SEG_FILE):
-            if SEG_MONTHS > 1:
-                SEG_MONTHS -= 1
-                log(f"  ⚠ 检测到闸门收紧, 段长降为 {SEG_MONTHS}M")
-        if i % LOG_EVERY == 0:
-            rate = i / (time.time() - t0) * 3600
-            log(f"进度 {i}/{len(uni)} (ok={ok} fail={fail}), {rate:.0f} 票/时, "
-                f"ETA {((len(uni) - i) / max(rate, 1)):.1f}h")
+            if _recent_floor_reject(FAILED_SEG_FILE):
+                if SEG_MONTHS > 1:
+                    SEG_MONTHS -= 1
+                    log(f"  ⚠ 检测到闸门收紧, 段长降为 {SEG_MONTHS}M")
+            if i % LOG_EVERY == 0:
+                rate = i / (time.time() - t0) * 3600
+                log(f"进度 {i}/{len(uni)} (ok={ok} fail={fail}), {rate:.0f} 票/时, "
+                    f"ETA {((len(uni) - i) / max(rate, 1)):.1f}h")
     log(f"回补结束: ok={ok} fail={fail} 用时 {(time.time() - t0) / 3600:.2f}h")
 
 
@@ -451,6 +448,8 @@ def main() -> None:
     ap.add_argument("--resume", action="store_true", help="跳过 done.txt 已有票")
     ap.add_argument("--codes", default=None, help="逗号分隔 ts_code, 如 600519.SH,000001.SZ")
     ap.add_argument("--limit", type=int, default=0)
+    ap.add_argument("--workers", type=int, default=int(os.environ.get("T258C_WORKERS", "8")),
+                    help="并发线程数 (默认 8; 上游单发 0.2-0.4s, 8 线程无限流实测)")
     ap.add_argument("--end-date", default=None, help="回补截止 YYYY-MM-DD, 默认今天")
     ap.add_argument("--strict-seg", action="store_true",
                     help="任一段失败即整票失败 (默认: 段失败记 failed_segments 且整票不进 done)")
