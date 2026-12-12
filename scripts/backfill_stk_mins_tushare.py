@@ -87,7 +87,7 @@ class TokenBucket:
 # ---------------------------------------------------------------------------
 # 客户端
 # ---------------------------------------------------------------------------
-def _patch_requests_timeout(timeout: int = 40) -> None:
+def _patch_requests_timeout(timeout: int = int(os.environ.get("T258C_TIMEOUT", "90"))) -> None:
     """tushare client 的 requests.post 无 timeout, 挂死即整批卡死 (12-09 实测)。
     给 Session.post 注入默认超时, 并强制全新连接 (不走 Session 连接池)——
     8 线程并发共享 Session 时, keep-alive 连接复用会触发上游 `Read timed out`
