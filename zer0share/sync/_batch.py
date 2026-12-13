@@ -808,6 +808,28 @@ class BatchSyncJob(SyncJob):
             df, err = self._fetch_quarters(qs)
 
         if df is None or (hasattr(df, "__len__") and len(df) == 0):
+            # 财报披露季驻留 (2026-12-13): income/balancesheet/cashflow 是
+            # kind=stock + date_col=end_date —— 逐只窗口 start~end 过滤的是
+            # **报告期**, 非披露季窗口内没有新报告期, 整轮 0 行是正常驻留,
+            # 不是零进度故障 (实测 12-13 全量重拉 1373 只, 上游最新报告期
+            # 仍是 20260930)。不降噪的话每年 11 月~次年 1 月每晚假告警。
+            # 判据: 窗口内无季末 ⇒ 不可能有新报告期 ⇒ 清计数、游标钳到窗口
+            # 起点-1 (下轮窗口仍从当期季末起, 不越过任何未落盘报告期)。
+            if (self.kind in ("stock", "full_stock")
+                    and self.date_col == "end_date"
+                    and not quarter_ends(start, end)):
+                rt.meta.clear_zero_progress(self.spec.name)
+                if not self._truncated:
+                    rt.meta.clear_bulk_ckpt(self.spec.name)
+                last = rt.meta.get_last_date(self.spec.name)
+                clamp = dateutil.add_days(start, -1)
+                if last is None or clamp > last:
+                    rt.meta.update_last_date(self.spec.name, clamp)
+                logger.info(
+                    f"{self.spec.name}: 窗口 {start}~{end} 内无季末, 上游不可能有"
+                    f"新报告期 — 视为披露驻留, 不计零进度 (游标钳至 {clamp})"
+                )
+                return
             if self._awaiting_upstream_publish(pending, end):
                 # 宽限窗口内零产出 = 上游还没发布 (weekly/monthly 的周五、月末)。
                 # 放在 WARNING/notifier 之前: 既有 cadence 节奏, 不该每周期推一条假告警。
