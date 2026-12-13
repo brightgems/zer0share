@@ -120,3 +120,46 @@ def test_cadence_zero_progress_past_grace_is_failure(tmp_path):
     assert meta.query_zero_progress("weekly") == 1, "越过宽限必须按故障计数"
     assert meta.get_last_date("weekly") == "20261113"
     meta.close()
+
+
+def test_fin_stock_end_date_dormant_no_streak(tmp_path):
+    """财报 stock×end_date 表: 非披露季窗口内无季末 -> 0 行是驻留, 不 bump。
+
+    2026-12-13 体检: income/balancesheet/cashflow 全量重拉 1373 只, 上游最新
+    报告期仍 20260930 (非披露季), 此前每晚误报零进度三连败。
+    """
+    from zer0share.catalog import INCOME_SPEC
+    days = ["20261210", "20261211"]
+    rt, meta = _runtime(tmp_path, days)
+    meta.update_last_date("income", "20260930")   # 游标=最新报告期
+
+    pro = MagicMock()
+    pro.income.return_value = pd.DataFrame()      # 整轮 0 行
+    store = DailyPartitionStore(tmp_path / "stock" / "income")
+    job = BatchSyncJob(table_name="income", spec=INCOME_SPEC, pro=pro,
+                       store=store, kind="stock", api_name="income",
+                       date_col="end_date", codes=["000001.SZ"])
+    job.run(rt)
+    assert meta.query_zero_progress("income") == 0
+    # 游标钳到窗口起点-1 = 20260930 (不越过未落盘报告期)
+    assert meta.get_last_date("income") == "20260930"
+
+
+def test_fin_stock_end_date_in_quarter_window_still_bumps(tmp_path):
+    """窗口内有季末 (真该有新报告期) 时, 0 行仍按故障 bump — 降噪不能吞真故障。"""
+    from zer0share.catalog import INCOME_SPEC
+    days = ["20261008", "20261009"]
+    rt, meta = _runtime(tmp_path, days)
+    meta.update_last_date("income", "20260930")   # 窗口 1001~1009 含 Q4? 不含季末
+    # 用 20261231 之后的窗口才有季末? quarter_ends 只看 3/6/9/12 月末:
+    # 游标 20260630 -> 窗口 0701~1009 含 20260930 季末
+    meta.update_last_date("income", "20260630")
+
+    pro = MagicMock()
+    pro.income.return_value = pd.DataFrame()
+    store = DailyPartitionStore(tmp_path / "stock" / "income")
+    job = BatchSyncJob(table_name="income", spec=INCOME_SPEC, pro=pro,
+                       store=store, kind="stock", api_name="income",
+                       date_col="end_date", codes=["000001.SZ"])
+    job.run(rt)
+    assert meta.query_zero_progress("income") == 1
