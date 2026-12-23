@@ -157,6 +157,9 @@ SYNC_TABLES = [
               help="也回补本地从未建成的表 (全历史, 极慢)")
 @click.option("--budget-seconds", type=float, default=None,
               help=f"批量取数整体时间预算秒数 (默认 {bulk_budget_default():.0f}; 0 = 不限)")
+@click.option("--full-scan", is_flag=True, default=False,
+              help="t372: 增量 full_stock 表 (fina_indicator) 本轮强制全史, "
+                   "跳过全史兜底间隔判断; 其余表不受影响")
 def sync(
     tables: tuple[str, ...],
     tables_csv: str,
@@ -173,6 +176,7 @@ def sync(
     dry_run: bool,
     include_missing: bool,
     budget_seconds: float | None,
+    full_scan: bool,
 ) -> None:
     """同步数据 (统一入口)。
 
@@ -309,6 +313,12 @@ def sync(
         eff_budget = bulk_budget_default()
     if eff_budget <= 0:
         eff_budget = None
+
+    # t372: --full-scan → 增量 full_stock 表本轮强制全史。模块级开关,
+    # BatchSyncJob.run() 直接读取, 避免改 run_sync/pipeline 签名。
+    if full_scan:
+        from zer0share.sync import _batch as _B
+        _B.FULL_SCAN_FORCE = True
 
     try:
         report = run_sync(

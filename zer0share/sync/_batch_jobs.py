@@ -97,7 +97,10 @@ BATCH_TABLES: dict[str, tuple] = {
     # (limit=5000 实测仍 100, offset=200 可取到 1998 年老行) —— 000001.SZ
     # 全史 235 行, 不翻页会静默丢 57%。五元组 = (kind, extra, date_col,
     # query_col, page_size)。
-    "fina_indicator":    ("full_stock", {}, "end_date", None, 100),
+    # t372 第 6 项 "incremental": 默认逐股带 end_date 窗口增量取数
+    # (窗口 = 游标-400d ~ today, 每股翻页 5-10 → 1-2 次, 周日全量 3.6h → <40min);
+    # 距上次全史 >90 天自动升级全史兜底, sync --full-scan 强制全史。
+    "fina_indicator":    ("full_stock", {}, "end_date", None, 100, "incremental"),
     # dividend (t210, 2026-11-19 直连探针改 date): 上游新行按 ann_date(公告日)
     # 到达, 但 start/end 窗口过滤的是 end_date(报告期) —— 逐只滚动窗口恒 0 行,
     # 全表自 20261029 静默冻结。探针 (scratch/probe_t210.py): ann_date=20261118
@@ -185,6 +188,8 @@ def build_batch_jobs(cfg, fetcher, codes: list[str] | None = None) -> list[Batch
         kind, extra, date_col = entry[0], entry[1], entry[2]
         query_col = entry[3] if len(entry) > 3 else None
         page_size = entry[4] if len(entry) > 4 else None
+        # t372: 第 6 项 mode="incremental" 透传给 job.incr_mode (registry 是 tuple)
+        mode = entry[5] if len(entry) > 5 else None
         spec = _SPECS[name]
         if kind == "snapshot":
             if name in SNAPSHOT_SKIP:
@@ -213,6 +218,8 @@ def build_batch_jobs(cfg, fetcher, codes: list[str] | None = None) -> list[Batch
                 cadence=CADENCE_TABLES.get(name),
                 heal_thin=name in HEAL_THIN_TABLES,
             )
+            if mode == "incremental":
+                job.incr_mode = True
         jobs.append(job)
     logger.info(f"batch jobs 注册完成: {len(jobs)} 张表")
     return jobs

@@ -82,6 +82,53 @@ def effective_cap() -> float:
     cap = MAX_TABLE_SECONDS if _CAP_OVERRIDE is None else _CAP_OVERRIDE
     return float(cap)
 
+
+# t372: full_stock 增量模式的窗口回看天数。窗口按 end_date（报告期）过滤，
+# 而"旧报告期新公告"修订（t210 教训）挂旧 end_date，窗口必须往回盖住修订
+# 滞后期：年报季修订前年数据、审计调整公告通常 ≤1 年。400 天 = 覆盖 4 个
+# 报告期季 + 修订滞后。env ZER0SHARE_FIN_INCR_LOOKBACK 可调。
+INCR_LOOKBACK_DAYS = 400
+try:
+    INCR_LOOKBACK_DAYS = int(os.environ.get("ZER0SHARE_FIN_INCR_LOOKBACK",
+                                            INCR_LOOKBACK_DAYS))
+except ValueError:
+    pass
+
+# t372: 全史兜底间隔（天）。距上次全史超过这么久，增量轮自动升级全史，
+# 防增量窗口外的远古修订永久漏拉。env ZER0SHARE_FULL_SCAN_INTERVAL_DAYS。
+FULL_SCAN_INTERVAL_DAYS = 90
+try:
+    FULL_SCAN_INTERVAL_DAYS = int(os.environ.get(
+        "ZER0SHARE_FULL_SCAN_INTERVAL_DAYS", FULL_SCAN_INTERVAL_DAYS))
+except ValueError:
+    pass
+
+# t372: 手动全史开关（sync --full-scan），run() 直接读取，避免改
+# run_sync/pipeline 签名。
+FULL_SCAN_FORCE: bool = False
+
+
+def incr_window(last: str | None, today: str,
+                lookback_days: int | None = None) -> tuple[str, str]:
+    """t372 增量窗口: [max(spec起点, 游标-lookback), today]。
+
+    游标为空 (首次) 时窗口从 spec.first_date 起 —— 增量模式自动退化为全史。
+    """
+    lb = INCR_LOOKBACK_DAYS if lookback_days is None else lookback_days
+    win_end = today
+    win_start = dateutil.add_days(last, -lb) if last else "19700101"
+    return win_start, win_end
+
+
+def should_full_scan(last_full_scan: str | None, today: str,
+                     interval_days: int | None = None) -> bool:
+    """t372 全史兜底判据: 从未全史 / 距今超过 interval_days ⇒ 本轮升级全史。"""
+    iv = FULL_SCAN_INTERVAL_DAYS if interval_days is None else interval_days
+    if not last_full_scan:
+        return True
+    return dateutil.add_days(last_full_scan, iv) < today
+
+
 PAGE_SIZE = 5000        # Tushare 单次上限
 MAX_PAGES = 200         # 单日翻页硬上限 (防死循环)
 RETRY_DELAYS = (5, 15, 45)
@@ -273,6 +320,10 @@ class BatchSyncJob(SyncJob):
         self._pro = pro
         self.store = store
         self.kind = kind
+        # t372: full_stock 第 6 项 mode="incremental" → 默认按窗口增量取数，
+        # 全史保留为兜底 (超期自动升级 / --full-scan 强制)。registry 是 tuple。
+        self.incr_mode = (isinstance(spec, tuple) and len(spec) > 6
+                          and spec[6] == "incremental")
         self.api_name = api_name or table_name
         self.date_col = date_col
         # 查询列 ≠ 分区列 (t210): dividend 上游按 ann_date(公告日) 出数,
@@ -296,6 +347,10 @@ class BatchSyncJob(SyncJob):
         self.cadence = cadence
         # heal_thin: 已存在但行数明显偏少的分区要重拉 (残页分区自愈)
         self.heal_thin = heal_thin
+        # t372: 本轮是否走增量窗口 (run() 起点决定; _fetch_codes 读取)
+        self._windowed = False
+        self._win_start = ""
+        self._win_end = ""
 
     # ---- 取数 ------------------------------------------------------------
     def _confirm_empty_day(self, d: str, rt: "SyncRuntime | None") -> bool:
@@ -496,10 +551,16 @@ class BatchSyncJob(SyncJob):
             if code in cooled_set:
                 return None, "cooled"  # t197-ii: 冷却中 (近期查过且 0 行), 不发请求
             if self.kind == "full_stock":
-                # 不传日期窗口: stk_rewards 的 start/end 过滤 end_date(报告期),
-                # 公告日新行挂在旧报告期下永远落不进滚动窗口 (t210); 上游又
-                # 忽略 period 参数, 只能按股全史 upsert 覆盖。
-                params = {"ts_code": code, **self.extra_params}
+                if self._windowed:
+                    # t372 增量模式: 逐股请求带 end_date 窗口 (参数形态同
+                    # kind="stock"), 每股返回从全史降到 ≤2 期, 翻页 5-10 → 1-2 次。
+                    params = {"ts_code": code,
+                              "start_date": self._win_start,
+                              "end_date": self._win_end, **self.extra_params}
+                else:
+                    # 全史模式: 不传日期窗口 (t210: 公告日新行挂旧报告期,
+                    # 只有全史 upsert 能覆盖); 上游忽略 period 参数。
+                    params = {"ts_code": code, **self.extra_params}
             else:
                 params = {"ts_code": code, "start_date": start, "end_date": end,
                           **self.extra_params}
@@ -777,10 +838,42 @@ class BatchSyncJob(SyncJob):
             if not codes:
                 logger.info(f"{self.spec.name}: 无股票代码可拉取")
                 return
-            # full_stock: 窗口键固定 (ckpt 只按 win_start 匹配, 固定后跨周可续传);
-            # 取数本身不传窗口 (见 _fetch_codes.fetch_one)。
-            win = ("19900101", end) if self.kind == "full_stock" else (start, end)
-            logger.info(f"{self.spec.name}: {win[0]}~{win[1]} 需拉 {len(codes)} 只")
+            # t372: full_stock 增量模式 —— 默认逐股带窗口取数, 全史降级为
+            # 兜底通道: 距上次全史超过 FULL_SCAN_INTERVAL_DAYS (或从未全史)
+            # 自动升级; sync --full-scan 强制。窗口键固定 ckpt 语义不变:
+            # 全史模式窗口键固定 ("19900101", end), 增量模式窗口键固定为
+            # ("INCR", end) —— 增量窗口逐日漂移, 不固定则跨周 ckpt 永远匹配
+            # 不上 (get_bulk_ckpt 按 win_start 精确匹配), 断点续传失效。
+            self._windowed = False
+            self._full_scan = True
+            if self.incr_mode and start_date is None:
+                today = rt.calendar.today()
+                force_full = FULL_SCAN_FORCE or start_date is not None
+                last_full = None
+                if rt.meta is not None:
+                    try:
+                        last_full = rt.meta.get_full_scan(self.spec.name)
+                    except Exception:  # noqa: BLE001 — 旧库无 full_scan_meta
+                        last_full = None
+                if not force_full and not should_full_scan(last_full, today):
+                    self._windowed = True
+                    self._full_scan = False
+                    last = rt.meta.get_last_date(self.spec.name)
+                    self._win_start, self._win_end = incr_window(last, today)
+            if self._windowed:
+                # ckpt 键用窗口起点 (日期形态, storage._parse 兼容), 同样固定
+                # ——增量窗口逐日漂移, 不固定则跨周 ckpt 永远匹配不上。
+                win = (self._win_start, end)
+                logger.info(f"{self.spec.name}: 增量窗口 "
+                            f"{self._win_start}~{self._win_end} 需拉 {len(codes)} 只")
+            else:
+                win = ("19900101", end) if self.kind == "full_stock" else (start, end)
+                if self.incr_mode:
+                    why = ("--full-scan 强制" if FULL_SCAN_FORCE else "全史兜底到期")
+                    logger.info(f"{self.spec.name}: {why}, 本轮全史 "
+                                f"{win[0]}~{win[1]} 需拉 {len(codes)} 只")
+                else:
+                    logger.info(f"{self.spec.name}: {win[0]}~{win[1]} 需拉 {len(codes)} 只")
             df, err = self._fetch_codes(codes, win[0], win[1], rt=rt)
         elif self.kind == "period":
             # 财报类: 按报告期拉全市场 (见 _fetch_periods)。
@@ -808,6 +901,23 @@ class BatchSyncJob(SyncJob):
             df, err = self._fetch_quarters(qs)
 
         if df is None or (hasattr(df, "__len__") and len(df) == 0):
+            # t372: 增量窗口轮 0 行 = 窗口内无新披露 (驻留), 不是零进度故障。
+            # 增量窗口 [cursor-400d, today] 按构造总含季末, 走不到下面的
+            # quarter_ends 驻留判据; 且窗口按 end_date(报告期) 过滤, 游标
+            # 推到 today 会越过未落盘报告期 (t210 教训)。钳到 win_start-1:
+            # 下轮窗口起点最多退到 2×lookback, 修订覆盖只增不减。
+            if (self._windowed and not self._truncated):
+                rt.meta.clear_zero_progress(self.spec.name)
+                rt.meta.clear_bulk_ckpt(self.spec.name)
+                last = rt.meta.get_last_date(self.spec.name)
+                clamp = dateutil.add_days(self._win_start, -1)
+                if last is None or clamp > last:
+                    rt.meta.update_last_date(self.spec.name, clamp)
+                logger.info(
+                    f"{self.spec.name}: 增量窗口 {self._win_start}~"
+                    f"{self._win_end} 无新行 — 视为披露驻留, 游标钳至 {clamp}"
+                )
+                return
             # 财报披露季驻留 (2026-12-13): income/balancesheet/cashflow 是
             # kind=stock + date_col=end_date —— 逐只窗口 start~end 过滤的是
             # **报告期**, 非披露季窗口内没有新报告期, 整轮 0 行是正常驻留,
@@ -906,6 +1016,14 @@ class BatchSyncJob(SyncJob):
                                             if self.kind == "date" else [end])
                 if frontier is not None:
                     rt.meta.update_last_date(self.spec.name, frontier)
+            # t372: 全史轮成功收尾 → 记 full_scan_meta (下次增量判据的锚)。
+            # 只在真正跑过全史的增量表上写; 非增量表不碰新表。
+            if (self.incr_mode and getattr(self, "_full_scan", False)
+                    and rt.meta is not None):
+                try:
+                    rt.meta.set_full_scan(self.spec.name, rt.calendar.today())
+                except Exception as exc:  # noqa: BLE001 — 记账失败不毁同步
+                    logger.warning(f"{self.spec.name}: full_scan 记账失败 {exc}")
         elapsed = time.monotonic() - started
         msg = (f"{self.spec.name} 同步完成\n"
                f"日期：{start} ~ {end}\n"

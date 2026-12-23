@@ -270,6 +270,15 @@ class MetaStore:
                 PRIMARY KEY (table_name, ts_code)
             )
         """)
+        # t372: full_stock 增量表的全史兜底记账 (上次全史日期 YYYYMMDD)。
+        # 只增表不改旧表 —— 旧代码读不到 full_scan_meta 不炸 (向后兼容)。
+        self._conn.execute("""
+            CREATE TABLE IF NOT EXISTS full_scan_meta (
+                table_name     VARCHAR PRIMARY KEY,
+                last_full_scan VARCHAR,
+                updated_at     TIMESTAMP
+            )
+        """)
         # 连续零进度轮次 (2026-11-14 t189): 整轮 success=0 且游标没动、但仍有未落盘日,
         # 就是"一个字都没推进"。etf_share_size 靠这个形态静默停更一个月 (每晚只有一行
         # INFO)。按 (表) 记连续轮次, 跨轮持久 —— 单轮偶发不算病, 连续才算。
@@ -376,6 +385,23 @@ class MetaStore:
         self._conn.execute(
             "DELETE FROM empty_probe WHERE table_name = ? AND trade_date = ?",
             [table_name, _parse(trade_date)]
+        )
+
+    # ---- t372: full_stock 增量表的全史兜底记账 --------------------------
+    def get_full_scan(self, table_name: str) -> str | None:
+        row = self._conn.execute(
+            "SELECT last_full_scan FROM full_scan_meta WHERE table_name = ?",
+            [table_name],
+        ).fetchone()
+        return row[0] if row else None
+
+    def set_full_scan(self, table_name: str, day: str) -> None:
+        self._conn.execute(
+            "INSERT INTO full_scan_meta (table_name, last_full_scan, updated_at) "
+            "VALUES (?, ?, now()) "
+            "ON CONFLICT (table_name) DO UPDATE SET "
+            "last_full_scan = excluded.last_full_scan, updated_at = now()",
+            [table_name, day],
         )
 
     # ---- 连续零进度轮次 (t189) -------------------------------------------
