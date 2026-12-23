@@ -255,3 +255,127 @@ def test_meta_store_full_scan_roundtrip(tmp_path):
     meta.set_full_scan("fina_indicator", "20270328")   # upsert
     assert meta.get_full_scan("fina_indicator") == "20270328"
     meta.close()
+
+
+# ------------------------------------------------- review round 1: ckpt 轮次锚
+#
+# 缺陷 (review 实锤): 增量 ckpt 键 = (窗口起点, end), 而窗口起点 = 游标-400d
+# 随成功轮游标 bump 每日漂移 → 中断轮 ckpt 在新一轮永远匹配不上 (断点续传
+# 失效); 同轮命中时 codes[resume_idx:] 破坏性切片 + 增量 truncated 钳游标,
+# 被跳过股票数据静默丢失。修法: ckpt 键 = (轮次不变量锚, end) —— 全史轮锚
+# = "19900101" 哨兵, 增量轮锚 = 轮初游标; 同轮 (含中断重跑) 稳定, 跨轮失效。
+
+def _fina_codes_job(tmp_path, rt, codes):
+    store = DailyPartitionStore(tmp_path / "stock" / "fina_indicator")
+    pro = MagicMock()
+    job = BatchSyncJob(table_name="fina_indicator", spec=FINA_INDICATOR_SPEC,
+                       pro=pro, store=store, kind="full_stock",
+                       api_name="fina_indicator", date_col="end_date",
+                       page_size=100, codes=codes)
+    job.incr_mode = True
+    return job
+
+
+def test_incr_ckpt_anchor_stable_within_round_despite_window_drift(tmp_path, monkeypatch):
+    """a. 同轮重跑命中 ckpt 续传: 窗口 win_start 漂移不影响锚匹配。"""
+    days = ["20261222", "20261223"]
+    rt, meta = _runtime(tmp_path, days)
+    codes = ["000001.SZ", "600519.SH", "600000.SH"]
+    # 中断轮 (轮初游标 20261220) 截断后留下的 ckpt, 键在锚下
+    meta.set_bulk_ckpt("fina_indicator", "20261220", "20261223", 1)
+
+    seen = []
+
+    def fake(pro_, api, params, paginate=None, sleep=0, page_size=None):
+        seen.append(params["ts_code"])
+        return pd.DataFrame({"ts_code": [params["ts_code"]]}), None
+
+    monkeypatch.setattr(B, "_fetch_paged", fake)
+    job = _fina_codes_job(tmp_path, rt, codes)
+    job._windowed = True
+    job._win_start, job._win_end = "20251116", "20261224"  # 窗口漂移
+    job._ckpt_anchor = "20261220"                          # 同轮锚不变
+    job._fetch_codes(codes, "20251116", "20261224", rt=rt)
+    assert seen == ["600519.SH", "600000.SH"], \
+        f"同轮重跑必须从断点续传, 实际拉了 {seen}"
+    meta.close()
+
+
+def test_incr_ckpt_anchor_invalidated_across_rounds(tmp_path, monkeypatch):
+    """b. 增量成功轮游标 bump 后, 下一轮锚变 → 旧 ckpt 不命中, 从头拉。
+
+    防的就是 review 指出的静默丢数据路径: 若跨轮继承陈旧 pos,
+    codes[resume_idx:] 会把头部股票本轮直接跳过, 而增量 truncated 钳游标,
+    这些股票的数据无声丢失。
+    """
+    days = ["20261222", "20261223"]
+    rt, meta = _runtime(tmp_path, days)
+    codes = ["000001.SZ", "600519.SH", "600000.SH"]
+    meta.set_bulk_ckpt("fina_indicator", "20261220", "20261223", 1)
+
+    seen = []
+
+    def fake(pro_, api, params, paginate=None, sleep=0, page_size=None):
+        seen.append(params["ts_code"])
+        return pd.DataFrame({"ts_code": [params["ts_code"]]}), None
+
+    monkeypatch.setattr(B, "_fetch_paged", fake)
+    job = _fina_codes_job(tmp_path, rt, codes)
+    job._windowed = True
+    job._win_start, job._win_end = "20251118", "20261224"
+    job._ckpt_anchor = "20261223"   # 新一轮锚 = 新游标
+    job._fetch_codes(codes, "20251118", "20261224", rt=rt)
+    assert seen == codes, f"跨轮不得继承陈旧 pos, 实际拉了 {seen}"
+    meta.close()
+
+
+def test_run_resume_hits_ckpt_written_by_interrupted_round(tmp_path, monkeypatch):
+    """c. 端到端: run() 自动模式, 中断轮 ckpt (锚=轮初游标) 在重跑时命中,
+    被跳过股票 = ckpt pos 之前已在本轮落盘的股票, 数据完整性由 merge 保证。"""
+    monkeypatch.setattr(B, "INCR_LOOKBACK_DAYS", 400)
+    monkeypatch.setattr(B, "FULL_SCAN_FORCE", False)
+    days = ["20261222", "20261223"]
+    rt, meta = _runtime(tmp_path, days)
+    codes = ["000001.SZ", "600519.SH", "600000.SH"]
+    meta.update_last_date("fina_indicator", "20261220")
+    meta.set_full_scan("fina_indicator", "20261213")   # 锚新 → 走增量
+    # 中断轮 (轮初游标同为 20261220) 截断留下的 ckpt: 已扫完第 1 只
+    meta.set_bulk_ckpt("fina_indicator", "20261220", "20261223", 1)
+
+    seen = []
+
+    def fake(pro_, api, params, paginate=None, sleep=0, page_size=None):
+        seen.append(params["ts_code"])
+        return pd.DataFrame({"ts_code": [params["ts_code"]],
+                             "end_date": ["20260930"], "roe": [1.0]}), None
+
+    monkeypatch.setattr(B, "_fetch_paged", fake)
+    job = _fina_codes_job(tmp_path, rt, codes)
+    job.run(rt)
+    assert seen == ["600519.SH", "600000.SH"], \
+        f"run() 重跑必须命中中断轮 ckpt 续传, 实际拉了 {seen}"
+    # 跳过路径兜底: ckpt 命中即同轮重跑, 被跳过的头部股票是中断轮已扫完
+    # 并已 merge 落盘的 (截断时 set_bulk_ckpt 只记已收结果的只数), 本轮
+    # merge 只补剩余股票, 整轮结束后 clear_bulk_ckpt, 无静默缺口。
+    assert meta.get_bulk_ckpt("fina_indicator", "20261220", "20261223") == 0, \
+        "完整轮收尾必须清 ckpt"
+    meta.close()
+
+
+def test_full_scan_ckpt_anchor_is_sentinel(tmp_path, monkeypatch):
+    """全史轮 ckpt 锚 = 19900101 哨兵 (窗口不随游标漂移, 跨中断轮稳定)。"""
+    monkeypatch.setattr(B, "FULL_SCAN_FORCE", True)
+    days = ["20261222", "20261223"]
+    rt, meta = _runtime(tmp_path, days)
+    codes = ["000001.SZ", "600519.SH"]
+    meta.update_last_date("fina_indicator", "20261220")
+
+    def fake(pro_, api, params, paginate=None, sleep=0, page_size=None):
+        return pd.DataFrame({"ts_code": [params["ts_code"]],
+                             "end_date": ["20260930"], "roe": [1.0]}), None
+
+    monkeypatch.setattr(B, "_fetch_paged", fake)
+    job = _fina_codes_job(tmp_path, rt, codes)
+    job.run(rt)
+    assert job._ckpt_anchor == "19900101", "全史轮锚必须是哨兵"
+    meta.close()

@@ -351,6 +351,9 @@ class BatchSyncJob(SyncJob):
         self._windowed = False
         self._win_start = ""
         self._win_end = ""
+        # t372-review: ckpt 键的轮次不变量锚 (全史轮=19900101, 增量轮=轮初
+        # 游标)。窗口 win_start 随游标每日漂移, 不能当 ckpt 锚。
+        self._ckpt_anchor = None
 
     # ---- 取数 ------------------------------------------------------------
     def _confirm_empty_day(self, d: str, rt: "SyncRuntime | None") -> bool:
@@ -519,7 +522,13 @@ class BatchSyncJob(SyncJob):
         meta = rt.meta if rt is not None else None
         resume_idx = 0
         if meta is not None:
-            resume_idx = meta.get_bulk_ckpt(self.table_name, start, end)
+            # t372-review: ckpt 键的 win_start 位优先用「轮次不变量锚」
+            # (self._ckpt_anchor), 无锚时保持旧语义 (窗口起点原样)。
+            # 增量窗口起点随游标每日漂移, 若直接拿它当键, 中断轮写的 ckpt
+            # 在新一轮永远匹配不上 (断点续传失效); 锚 = 轮初游标/全史哨兵,
+            # 同一轮 (含中断重跑) 稳定, 跨轮自动失效。
+            ck = getattr(self, "_ckpt_anchor", None) or start
+            resume_idx = meta.get_bulk_ckpt(self.table_name, ck, end)
             if resume_idx:
                 logger.info(f"{self.table_name}: 按股续传 {start}~{end}, "
                             f"跳过前 {resume_idx} 只")
@@ -609,7 +618,8 @@ class BatchSyncJob(SyncJob):
                         # 每轮都从第 1 只重新啃, 财报五表/weekly/monthly 实际永久
                         # 卡在头部几十只 (实测 weekly 20261106 只有 132/5923 只)。
                         if meta is not None:
-                            meta.set_bulk_ckpt(self.table_name, start, end,
+                            ck = getattr(self, "_ckpt_anchor", None) or start
+                            meta.set_bulk_ckpt(self.table_name, ck, end,
                                                resume_idx + done_n)
                         break
                     if err == "cooled":
@@ -838,14 +848,23 @@ class BatchSyncJob(SyncJob):
             if not codes:
                 logger.info(f"{self.spec.name}: 无股票代码可拉取")
                 return
+            # t372-review: ckpt 键 = (轮次不变量锚, end)。锚必须在一轮内
+            # (含 SIGTERM 中断后重跑) 稳定、跨轮自动失效:
+            #   full_stock 全史轮锚 = "19900101" 哨兵 (窗口不随游标漂移);
+            #   full_stock 增量轮锚 = 轮初游标 cursor_before_early (成功轮
+            #     游标 bump 后, 下一轮锚随之变 → 旧 ckpt 自动失效, 不会继承
+            #     陈旧 pos 破坏性跳过股票);
+            #   kind=stock 保持旧语义 (锚=None → 用窗口起点, 游标截断轮
+            #     不推进所以键稳定, t214/test_table_time_cap 回归不变)。
+            # 增量窗口 win_start = 游标-400d 逐日漂移, 绝不能当锚 —— 否则
+            # 中断轮的 ckpt 在新一轮永远匹配不上, 断点续传形同虚设。
+            #
             # t372: full_stock 增量模式 —— 默认逐股带窗口取数, 全史降级为
             # 兜底通道: 距上次全史超过 FULL_SCAN_INTERVAL_DAYS (或从未全史)
-            # 自动升级; sync --full-scan 强制。窗口键固定 ckpt 语义不变:
-            # 全史模式窗口键固定 ("19900101", end), 增量模式窗口键固定为
-            # ("INCR", end) —— 增量窗口逐日漂移, 不固定则跨周 ckpt 永远匹配
-            # 不上 (get_bulk_ckpt 按 win_start 精确匹配), 断点续传失效。
+            # 自动升级; sync --full-scan 强制。
             self._windowed = False
             self._full_scan = True
+            self._ckpt_anchor = None
             if self.incr_mode and start_date is None:
                 today = rt.calendar.today()
                 force_full = FULL_SCAN_FORCE or start_date is not None
@@ -860,9 +879,13 @@ class BatchSyncJob(SyncJob):
                     self._full_scan = False
                     last = rt.meta.get_last_date(self.spec.name)
                     self._win_start, self._win_end = incr_window(last, today)
+            if self.kind == "full_stock":
+                # 锚必须是 YYYYMMDD 日期形态 (storage._parse 兼容); 首轮游标
+                # 为空时用 spec.first_date 兜底, 保证锚恒非空、跨轮可比。
+                self._ckpt_anchor = ("19900101" if self._full_scan
+                                     else (cursor_before_early
+                                           or self.spec.first_date))
             if self._windowed:
-                # ckpt 键用窗口起点 (日期形态, storage._parse 兼容), 同样固定
-                # ——增量窗口逐日漂移, 不固定则跨周 ckpt 永远匹配不上。
                 win = (self._win_start, end)
                 logger.info(f"{self.spec.name}: 增量窗口 "
                             f"{self._win_start}~{self._win_end} 需拉 {len(codes)} 只")
